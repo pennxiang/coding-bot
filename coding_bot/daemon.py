@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import subprocess
 import threading
 import time
 import uuid
@@ -1400,6 +1402,10 @@ class CodingBotDaemon:
         summary_text = str(payload.get("summary") or res.text).strip()
         extra_lines: list[str] = []
         created_pr_url = ""
+        pushed_commit_sha = ""
+        target_pr_number = issue.number if issue.is_pr else 0
+        target_pr_url = issue.html_url if issue.is_pr else ""
+        post_push_sections: list[str] = []
 
         if primary_dirty:
             commit_sha = self.git_mgr.commit_and_push(
@@ -1410,6 +1416,7 @@ class CodingBotDaemon:
                 protected_patterns=job.repo_cfg.protected_branches,
                 clone_url=clone_url,
             )
+            pushed_commit_sha = commit_sha
             extra_lines.append(f"- **Branch**: `{target_branch}`")
             extra_lines.append(f"- **Commit**: `{commit_sha[:12]}`")
 
@@ -1432,11 +1439,42 @@ class CodingBotDaemon:
                     pr_base,
                 )
                 created_pr_url = pr_url
-                extra_lines.append(f"- **Draft PR**: #{pr_num} {pr_url}")
+                target_pr_number = pr_num
+                target_pr_url = pr_url
+                extra_lines.append(f"- **PR**: #{pr_num} {pr_url}")
                 if template_warnings:
                     extra_lines.append(
                         "- **PR Template 提示**: " + "; ".join(template_warnings)
                     )
+
+            post_push_task = str(payload.get("post_push_task") or "").strip()
+            pp_lines, pp_section, pp_sessions, pp_tok = self._run_post_push_phase(
+                job=job,
+                effective_mode=effective_mode,
+                issue=issue,
+                worktree_path=worktree_path,
+                runner=runner,
+                timeout_sec=timeout_sec,
+                idle_timeout_sec=idle_timeout_sec,
+                extra_dirs=extra_dirs,
+                skip_permissions=skip_permissions,
+                target_branch=target_branch,
+                pr_base=pr_base,
+                commit_sha=pushed_commit_sha,
+                pr_number=target_pr_number,
+                pr_url=target_pr_url,
+                post_push_task=post_push_task,
+                on_progress=on_progress,
+            )
+            extra_lines.extend(pp_lines)
+            if pp_section:
+                post_push_sections.append(pp_section)
+            for s in pp_sessions:
+                if s and s not in sessions:
+                    sessions.append(s)
+            tok["input"] += pp_tok["input"]
+            tok["output"] += pp_tok["output"]
+            tok["total"] += pp_tok["total"]
 
         for sibling, sub_wt in dirty_siblings:
             sib_cfg = self._find_configured_repo_for_sibling(sibling)
@@ -1500,6 +1538,9 @@ class CodingBotDaemon:
             )
 
         final_md = "\n".join(extra_lines) + "\n\n" + summary_text
+        if post_push_sections:
+            final_md = final_md + "\n\n" + "\n\n".join(post_push_sections)
+        meta["elapsed_sec"] = time.monotonic() - started
         rendered = render_standard_comment(
             marker=self.config.general.reply_marker,
             title=f"✅ {bot_name} `{effective_mode}` 完成",
@@ -1507,6 +1548,152 @@ class CodingBotDaemon:
             meta=meta,
         )
         return rendered, sessions, tok, created_pr_url
+
+    def _run_post_push_phase(
+        self,
+        *,
+        job: _QueuedJob,
+        effective_mode: str,
+        issue: IssueOrPR,
+        worktree_path: Path,
+        runner: AgentRunner,
+        timeout_sec: int,
+        idle_timeout_sec: int,
+        extra_dirs: tuple[Path, ...],
+        skip_permissions: bool,
+        target_branch: str,
+        pr_base: str,
+        commit_sha: str,
+        pr_number: int,
+        pr_url: str,
+        post_push_task: str,
+        on_progress: Callable[[dict[str, Any]], None],
+    ) -> tuple[list[str], str, list[str], dict[str, int]]:
+        """Run optional post-push shell hook, Phase-2 agent task, and auto-comment on clean HEAD."""
+        extra_lines: list[str] = []
+        section_md = ""
+        sessions: list[str] = []
+        tok = {"input": 0, "output": 0, "total": 0}
+
+        if job.repo_cfg.post_push_cmd and not job.cancel_event.is_set():
+            hook_env = dict(os.environ)
+            hook_env.update(
+                {
+                    "CODING_BOT_REPO_SLUG": job.repo_cfg.slug,
+                    "CODING_BOT_ISSUE_NUMBER": str(issue.number),
+                    "CODING_BOT_PR_NUMBER": str(pr_number) if pr_number else "",
+                    "CODING_BOT_PR_URL": pr_url,
+                    "CODING_BOT_BRANCH": target_branch,
+                    "CODING_BOT_HEAD_SHA": commit_sha,
+                    "CODING_BOT_BASE_BRANCH": pr_base,
+                    "CODING_BOT_MODE": effective_mode,
+                    "CODING_BOT_WORKTREE": str(worktree_path),
+                    "CODING_BOT_TEA_LOGIN": job.provider_cfg.tea_login,
+                }
+            )
+            try:
+                proc = subprocess.run(
+                    job.repo_cfg.post_push_cmd,
+                    shell=True,
+                    cwd=str(worktree_path),
+                    env=hook_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=job.repo_cfg.post_push_timeout_sec,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    tail = (proc.stdout or "").strip().splitlines()[-1:] or ["ok"]
+                    extra_lines.append(f"- **Post-Push Hook**: ✅ passed (`{tail[0][:120]}`)")
+                else:
+                    err_snip = (proc.stderr or proc.stdout or "").strip()[:240]
+                    logger.warning(
+                        "Post-push hook failed for %s (exit %d): %s",
+                        job.job_id,
+                        proc.returncode,
+                        err_snip,
+                    )
+                    extra_lines.append(
+                        f"- **Post-Push Hook**: ⚠️ exited {proc.returncode} (`{err_snip}`)"
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.warning("Post-push hook error for %s: %s", job.job_id, exc)
+                extra_lines.append(f"- **Post-Push Hook**: ⚠️ error (`{exc}`)")
+
+        if post_push_task and not job.cancel_event.is_set():
+            tea_hint = (
+                f"\n- Configured `tea` CLI login: `{job.provider_cfg.tea_login}`"
+                if job.provider_cfg.tea_login
+                else ""
+            )
+            target_desc = (
+                f"PR #{pr_number} ({pr_url})" if pr_number else f"Issue #{issue.number}"
+            )
+            p2_prompt = (
+                "## Phase-2 Post-Push Task (Clean Pushed Worktree)\n\n"
+                "The daemon has ALREADY committed and pushed Phase-1 changes. "
+                "Your current working directory is CLEAN and checked out at the exact pushed HEAD.\n\n"
+                f"- Repository: `{job.repo_cfg.slug}`\n"
+                f"- Target: {target_desc}\n"
+                f"- Pushed Branch: `{target_branch}`\n"
+                f"- Pushed HEAD SHA: `{commit_sha}`\n"
+                f"- Base Branch: `{pr_base}`{tea_hint}\n\n"
+                "### Rules\n"
+                "1. Execute ONLY the requested post-push steps below (e.g., generating/uploading "
+                "commit-bound review evidence, updating the PR description, or posting CI trigger comments).\n"
+                "2. Do NOT modify tracked source files or run `git commit` / `git push`.\n"
+                "3. Clean up any temporary files you create before finishing.\n"
+                "4. Report exact commands run and verified results concisely in Chinese.\n\n"
+                f"### Requested Post-Push Task\n{post_push_task}\n"
+            )
+            try:
+                p2_res = self._run_agent_with_slot(
+                    runner,
+                    job_id=f"{job.job_id}-postpush",
+                    worktree_path=worktree_path,
+                    prompt=p2_prompt,
+                    mode=effective_mode,
+                    model_id=job.cmd.model_id,
+                    effort=job.cmd.effort,
+                    timeout_sec=min(timeout_sec, 1200),
+                    idle_timeout_sec=min(idle_timeout_sec, 600),
+                    cancel_event=job.cancel_event,
+                    extra_dirs=extra_dirs,
+                    skip_permissions=skip_permissions,
+                    on_progress=on_progress,
+                )
+                tok["input"] += p2_res.input_tokens
+                tok["output"] += p2_res.output_tokens
+                tok["total"] += p2_res.total_tokens
+                if p2_res.session_id:
+                    sessions.append(p2_res.session_id)
+                if p2_res.success:
+                    extra_lines.append("- **Post-Push Task**: ✅ completed")
+                    if p2_res.text:
+                        section_md = f"### Post-Push 执行结果\n\n{p2_res.text.strip()}"
+                else:
+                    extra_lines.append(
+                        f"- **Post-Push Task**: ⚠️ failed (`{p2_res.error_message[:200]}`)"
+                    )
+            except Exception as exc:
+                logger.warning("Post-push agent task failed for %s: %s", job.job_id, exc)
+                extra_lines.append(f"- **Post-Push Task**: ⚠️ error (`{str(exc)[:200]}`)")
+
+        if job.repo_cfg.post_push_comment and pr_number > 0 and not job.cancel_event.is_set():
+            try:
+                cid = job.provider.post_comment(
+                    job.repo_cfg.slug, pr_number, job.repo_cfg.post_push_comment
+                )
+                extra_lines.append(
+                    f"- **Post-Push Comment**: ✅ posted `{job.repo_cfg.post_push_comment}` (#{cid})"
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Post-push comment failed for %s PR #%d: %s", job.job_id, pr_number, exc
+                )
+                extra_lines.append(f"- **Post-Push Comment**: ⚠️ failed (`{str(exc)[:180]}`)")
+
+        return extra_lines, section_md, sessions, tok
 
     def drain_queues(self) -> None:
         """Block until all currently submitted jobs finish."""

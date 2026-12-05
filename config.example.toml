@@ -130,6 +130,13 @@ allow_push_others_pr = false
 # pr_templates = [".gitea/PULL_REQUEST_TEMPLATE.md"]
 # Optional custom review comment formatter executable receiving payload JSON on stdin:
 # comment_formatter_cmd = ""
+# Optional post-push shell hook executed in the clean worktree right after commit+push:
+# Receives CODING_BOT_REPO_SLUG, CODING_BOT_PR_NUMBER, CODING_BOT_PR_URL, CODING_BOT_BRANCH,
+# CODING_BOT_HEAD_SHA, CODING_BOT_BASE_BRANCH, CODING_BOT_WORKTREE, CODING_BOT_TEA_LOGIN.
+# post_push_cmd = ""
+# post_push_timeout_sec = 600
+# Optional comment automatically posted to the target PR after push (e.g., "/ci build"):
+# post_push_comment = ""
 
 # ---- Headless CLI Backends ----
 [agents.agy]

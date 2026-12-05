@@ -144,6 +144,9 @@ class RepoConfig:
     pr_templates: tuple[str, ...] = ()
     comment_formatter_cmd: str = ""
     local_path: Path | None = None
+    post_push_cmd: str = ""
+    post_push_timeout_sec: int = 600
+    post_push_comment: str = ""
 
     @property
     def repo_key(self) -> str:
@@ -624,6 +627,11 @@ def load_config(path: str | Path) -> AppConfig:
         ):
             raise ConfigError(f"{ctx}.pr_templates must be a list of strings")
         formatter_cmd = str(rcfg.get("comment_formatter_cmd", "")).strip()
+        post_push_cmd = str(rcfg.get("post_push_cmd", "")).strip()
+        post_push_timeout_sec = rcfg.get("post_push_timeout_sec", 600)
+        if not isinstance(post_push_timeout_sec, int) or post_push_timeout_sec <= 0:
+            raise ConfigError(f"{ctx}.post_push_timeout_sec must be a positive integer")
+        post_push_comment = str(rcfg.get("post_push_comment", "")).strip()
         local_path_raw = rcfg.get("local_path")
         local_path: Path | None = None
         if local_path_raw is not None:
@@ -642,6 +650,9 @@ def load_config(path: str | Path) -> AppConfig:
             pr_templates=tuple(t.strip() for t in pr_templates_raw),
             comment_formatter_cmd=formatter_cmd,
             local_path=local_path,
+            post_push_cmd=post_push_cmd,
+            post_push_timeout_sec=post_push_timeout_sec,
+            post_push_comment=post_push_comment,
         )
         if repo_obj.repo_key in seen_repo_keys:
             raise ConfigError(f"Duplicate repository entry: {repo_obj.repo_key}")

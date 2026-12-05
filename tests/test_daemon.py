@@ -517,6 +517,127 @@ class DaemonTests(unittest.TestCase):
             finally:
                 daemon.stop()
 
+    def test_post_push_hook_phase2_agent_task_and_auto_comment(self) -> None:
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp) / "work"
+            marker_file = Path(tmp) / "hook-env.txt"
+            cfg = make_test_config(work_root)
+            repo0 = replace(
+                cfg.repos[0],
+                post_push_cmd=(
+                    f'printf "%s|%s|%s" "$CODING_BOT_HEAD_SHA" "$CODING_BOT_PR_NUMBER" "$CODING_BOT_BRANCH" '
+                    f'> "{marker_file}" && echo hook-done'
+                ),
+                post_push_comment="/ci build",
+            )
+            cfg = replace(cfg, repos=(repo0,))
+
+            provider = FakeProvider()
+            provider.issues[88] = IssueOrPR(
+                number=88,
+                title="Fix flaky test",
+                body="desc",
+                state="open",
+                author="alice",
+                is_pr=True,
+                head_branch="feat/my-pr",
+                base_branch="main",
+                html_url="https://git.example.com/gitea/acme/demo-repo/pulls/88",
+            )
+            git_mgr = FakeGitMgr(work_root)
+            git_mgr.dirty = True
+            prompts_seen: list[str] = []
+
+            class TwoPhaseRunner:
+                def execute(self, *, job_id, worktree_path, prompt, **kwargs):
+                    prompts_seen.append(prompt)
+                    if job_id.endswith("-postpush"):
+                        return AgentResult(
+                            success=True,
+                            text="已上传 local evidence 并更新 PR 描述。",
+                            structured_json=None,
+                            exit_code=0,
+                            elapsed_sec=0.2,
+                            raw_log_path=work_root / "p2.log",
+                            session_id="sess-p2",
+                            input_tokens=10,
+                            output_tokens=20,
+                            total_tokens=30,
+                        )
+                    payload = {
+                        "commit_message": "fix: add deterministic regression test",
+                        "pr_title": "fix: flaky test",
+                        "pr_body": "## Summary\nFixed",
+                        "summary": "Added subprocess regression test.",
+                        "post_push_task": "Generate and upload local review evidence for pushed HEAD",
+                    }
+                    return AgentResult(
+                        success=True,
+                        text=f"```json\n{json.dumps(payload)}\n```",
+                        structured_json=payload,
+                        exit_code=0,
+                        elapsed_sec=0.3,
+                        raw_log_path=work_root / "p1.log",
+                        session_id="sess-p1",
+                        input_tokens=100,
+                        output_tokens=50,
+                        total_tokens=150,
+                    )
+
+            daemon = CodingBotDaemon(
+                cfg,
+                git_mgr=git_mgr,
+                provider_factory=lambda _c, _t: provider,
+                runner_factory=lambda name, _cfg, _wr: TwoPhaseRunner(),
+                token_resolver=lambda _c: "tok",
+            )
+            try:
+                daemon.store.set_cursor("gitea:acme/demo-repo", "2026-12-03T00:00:00Z")
+                provider.recent_comments = [
+                    Comment(
+                        "300",
+                        "alice",
+                        "@coding-bot fix it and upload evidence + /ci build",
+                        "2026-12-03T00:05:00Z",
+                        "",
+                        88,
+                    ),
+                ]
+                self.assertEqual(daemon.poll_once(), 1)
+                daemon.drain_queues()
+
+                # 1) post_push_cmd ran with pushed SHA, PR#, and branch
+                self.assertTrue(marker_file.is_file())
+                self.assertEqual(
+                    marker_file.read_text(encoding="utf-8"),
+                    "abcdef1234567890|88|feat/my-pr",
+                )
+                # 2) Phase-2 post_push_task ran with pushed HEAD SHA and PR #88
+                self.assertEqual(len(prompts_seen), 2)
+                self.assertIn("abcdef1234567890", prompts_seen[1])
+                self.assertIn("PR #88", prompts_seen[1])
+                self.assertIn("Generate and upload local review evidence", prompts_seen[1])
+                # 3) post_push_comment posted `/ci build` to PR #88
+                self.assertTrue(
+                    any(num == 88 and body == "/ci build" for num, _, body in provider.posted)
+                )
+                # 4) Final comment & task record include both phases
+                final_comment = provider.updated[-1][1]
+                self.assertIn("Post-Push Hook", final_comment)
+                self.assertIn("Post-Push Task", final_comment)
+                self.assertIn("Post-Push 执行结果", final_comment)
+                self.assertIn("已上传 local evidence", final_comment)
+                self.assertIn("Post-Push Comment", final_comment)
+
+                task = daemon.store.get_recent_tasks("gitea:acme/demo-repo", limit=1)[0]
+                self.assertEqual(task.status, "succeeded")
+                self.assertEqual(task.session_id, "sess-p1,sess-p2")
+                self.assertEqual(task.total_tokens, 180)
+            finally:
+                daemon.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
