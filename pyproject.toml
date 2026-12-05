@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coding-bot"
+version = "0.2.0"
+description = "24/7 Git coding agent daemon driving agy, claude, and codex CLIs for Gitea and GitHub"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+coding-bot = "coding_bot.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["coding_bot*"]
+
+[tool.setuptools.package-data]
+coding_bot = ["prompts/**/*.md"]

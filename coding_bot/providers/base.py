@@ -1,0 +1,63 @@
+"""Abstract base interface for Git forge providers (Gitea, GitHub, etc.)."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+
+from coding_bot.models import Comment, IssueOrPR
+
+
+class ProviderError(RuntimeError):
+    """Raised when an API call to a Git forge fails."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class ForgeProvider(ABC):
+    """Unified interface for polling comments and interacting with Issues/PRs."""
+
+    @abstractmethod
+    def check_auth(self) -> str:
+        """Verify credentials and return the authenticated username."""
+
+    @abstractmethod
+    def list_recent_comments(
+        self, repo_slug: str, since_iso: str, limit: int = 50
+    ) -> list[Comment]:
+        """Return repository-wide issue/PR comments updated/created since `since_iso`."""
+
+    @abstractmethod
+    def get_issue_or_pr(self, repo_slug: str, number: int) -> IssueOrPR:
+        """Fetch metadata for an issue or pull request by number."""
+
+    @abstractmethod
+    def list_thread_comments(
+        self, repo_slug: str, number: int, limit: int = 30
+    ) -> list[Comment]:
+        """Fetch recent comments in the given issue/PR thread."""
+
+    @abstractmethod
+    def post_comment(self, repo_slug: str, number: int, body: str) -> str:
+        """Create a comment on an issue/PR and return its string comment ID."""
+
+    @abstractmethod
+    def update_comment(
+        self,
+        repo_slug: str,
+        comment_id: str,
+        body: str,
+        fallback_issue_number: int | None = None,
+    ) -> str:
+        """Update an existing comment in place, returning the resulting comment ID."""
+
+    @abstractmethod
+    def create_draft_pr(
+        self, repo_slug: str, title: str, body: str, head: str, base: str
+    ) -> tuple[int, str]:
+        """Create a draft pull request and return (pr_number, html_url)."""
+
+    @abstractmethod
+    def repo_clone_url(self, repo_slug: str) -> str:
+        """Return the HTTPS clone URL for a repository."""

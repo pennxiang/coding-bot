@@ -1,0 +1,419 @@
+"""Base headless CLI runner with real-time streaming logs, idle-stall detection, and resume."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any, Callable
+
+from coding_bot.config import AgentConfig
+from coding_bot.models import AgentResult
+
+
+def ensure_empty_mcp_config(work_root: Path) -> Path:
+    """Create a bot-managed empty MCP config file to block untrusted repo .mcp.json."""
+    work_root.mkdir(parents=True, exist_ok=True)
+    mcp_path = work_root / "empty-mcp.json"
+    if not mcp_path.is_file():
+        mcp_path.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    return mcp_path
+
+
+class AgentRunner(ABC):
+    """Abstract base class for invoking headless coding-agent CLIs."""
+
+    def __init__(self, cfg: AgentConfig, work_root: Path) -> None:
+        self.cfg = cfg
+        self.work_root = Path(work_root).expanduser()
+        self.logs_dir = self.work_root / "logs"
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+
+    def check_available(self) -> str | None:
+        """Return resolved binary path if installed on PATH, else None."""
+        return shutil.which(self.cfg.bin)
+
+    @abstractmethod
+    def build_command(
+        self,
+        *,
+        worktree_path: Path,
+        prompt: str,
+        mode: str,
+        model_id: str,
+        effort: str,
+        output_file: Path,
+        extra_dirs: tuple[Path, ...] = (),
+        skip_permissions: bool = False,
+        resume_session_id: str = "",
+    ) -> tuple[list[str], str | None]:
+        """Return (argv, optional_stdin_text) for the headless CLI invocation."""
+
+    @abstractmethod
+    def parse_output(self, stdout: str, stderr: str, output_file: Path) -> str:
+        """Extract the final human/JSON text from CLI stdout or output_file."""
+
+    def parse_stream_event(self, line: str) -> dict[str, Any] | None:
+        """Optionally parse one streamed stdout line into live progress fields."""
+        return None
+
+    def extract_session_id(
+        self,
+        stdout: str,
+        stderr: str,
+        argv: list[str] | None = None,
+    ) -> str:
+        """Extract CLI conversation/session ID for resume and lifecycle GC."""
+        return ""
+
+    def extract_usage(self, stdout: str, stderr: str) -> tuple[int, int, int]:
+        """Extract (input_tokens, output_tokens, total_tokens) from CLI output."""
+        return (0, 0, 0)
+
+    def execute(
+        self,
+        *,
+        job_id: str,
+        worktree_path: Path,
+        prompt: str,
+        mode: str,
+        model_id: str,
+        effort: str,
+        timeout_sec: int,
+        cancel_event: threading.Event | None = None,
+        extra_dirs: tuple[Path, ...] = (),
+        skip_permissions: bool = False,
+        idle_timeout_sec: int = 0,
+        resume_session_id: str = "",
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+    ) -> AgentResult:
+        """Run the headless CLI with real-time log streaming, wall/idle timeouts, and cancellation."""
+        output_file = self.logs_dir / f"{job_id}.last.txt"
+        log_path = self.logs_dir / f"{job_id}.log"
+        argv, stdin_text = self.build_command(
+            worktree_path=worktree_path,
+            prompt=prompt,
+            mode=mode,
+            model_id=model_id,
+            effort=effort,
+            output_file=output_file,
+            extra_dirs=extra_dirs,
+            skip_permissions=skip_permissions,
+            resume_session_id=resume_session_id,
+        )
+
+        started = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(worktree_path),
+                stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            elapsed = time.monotonic() - started
+            return AgentResult(
+                success=False,
+                text="",
+                structured_json=None,
+                exit_code=127,
+                elapsed_sec=elapsed,
+                raw_log_path=str(log_path),
+                error_message=f"CLI binary '{self.cfg.bin}' not found in PATH.",
+                backend=self.cfg.name,
+                model_id=model_id,
+                effort=effort,
+            )
+
+        log_lock = threading.Lock()
+        state_lock = threading.Lock()
+        stdout_lines: list[str] = []
+        stderr_lines: list[str] = []
+        live_state: dict[str, Any] = {
+            "last_activity": started,
+            "session_id": resume_session_id,
+            "step_count": 0,
+            "last_event": "starting",
+            "total_tokens": 0,
+        }
+
+        log_fp = log_path.open("w", encoding="utf-8")
+        log_fp.write(f"COMMAND: {' '.join(argv)}\n--- LIVE STREAM ---\n")
+        log_fp.flush()
+
+        def _feed_stdin() -> None:
+            if proc.stdin is None:
+                return
+            try:
+                if stdin_text is not None:
+                    proc.stdin.write(stdin_text)
+                proc.stdin.close()
+            except OSError:
+                pass
+
+        def _read_stdout() -> None:
+            if proc.stdout is None:
+                return
+            for line in proc.stdout:
+                stdout_lines.append(line)
+                now = time.monotonic()
+                parsed_ev = self.parse_stream_event(line)
+                snap_ev: dict[str, Any] | None = None
+                with state_lock:
+                    live_state["last_activity"] = now
+                    if parsed_ev:
+                        if parsed_ev.get("session_id"):
+                            live_state["session_id"] = parsed_ev["session_id"]
+                        if parsed_ev.get("step_inc"):
+                            live_state["step_count"] += 1
+                        if parsed_ev.get("summary"):
+                            live_state["last_event"] = str(parsed_ev["summary"])
+                        if parsed_ev.get("total_tokens"):
+                            live_state["total_tokens"] = max(
+                                int(live_state["total_tokens"]),
+                                int(parsed_ev["total_tokens"]),
+                            )
+                        snap_ev = {
+                            "elapsed_sec": now - started,
+                            "last_activity_age_sec": 0.0,
+                            "session_id": live_state["session_id"],
+                            "step_count": live_state["step_count"],
+                            "last_event": live_state["last_event"],
+                            "total_tokens": live_state["total_tokens"],
+                        }
+                with log_lock:
+                    log_fp.write(line)
+                    log_fp.flush()
+                if snap_ev is not None and on_progress is not None:
+                    try:
+                        on_progress(snap_ev)
+                    except Exception:
+                        pass
+
+        def _read_stderr() -> None:
+            if proc.stderr is None:
+                return
+            for line in proc.stderr:
+                stderr_lines.append(line)
+                with state_lock:
+                    live_state["last_activity"] = time.monotonic()
+                with log_lock:
+                    log_fp.write(f"[stderr] {line}")
+                    log_fp.flush()
+
+        stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+        stdout_thread = threading.Thread(target=_read_stdout, daemon=True)
+        stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+        if stdin_text is not None:
+            stdin_thread.start()
+        stdout_thread.start()
+        stderr_thread.start()
+
+        cancelled = False
+        timed_out = False
+        stalled = False
+        deadline = started + timeout_sec
+        last_heartbeat = started
+
+        try:
+            while proc.poll() is None:
+                now = time.monotonic()
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    self._terminate_process_group(proc.pid)
+                    break
+                if now >= deadline:
+                    timed_out = True
+                    self._terminate_process_group(proc.pid)
+                    break
+                with state_lock:
+                    idle_age = now - float(live_state["last_activity"])
+                    hb_snap = {
+                        "elapsed_sec": now - started,
+                        "last_activity_age_sec": idle_age,
+                        "session_id": live_state["session_id"],
+                        "step_count": live_state["step_count"],
+                        "last_event": live_state["last_event"],
+                        "total_tokens": live_state["total_tokens"],
+                    }
+                if idle_timeout_sec > 0 and idle_age >= idle_timeout_sec:
+                    stalled = True
+                    self._terminate_process_group(proc.pid)
+                    break
+                if on_progress is not None and (now - last_heartbeat) >= 15.0:
+                    last_heartbeat = now
+                    try:
+                        on_progress(hb_snap)
+                    except Exception:
+                        pass
+                time.sleep(0.2)
+
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                self._terminate_process_group(proc.pid)
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+            stdout_thread.join(timeout=5.0)
+            stderr_thread.join(timeout=5.0)
+            if stdin_text is not None:
+                stdin_thread.join(timeout=2.0)
+
+            for stream in (proc.stdout, proc.stderr, proc.stdin):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+            elapsed = time.monotonic() - started
+            stdout = "".join(stdout_lines)
+            stderr = "".join(stderr_lines)
+            exit_code = proc.returncode if proc.returncode is not None else -1
+            session_id = (
+                self.extract_session_id(stdout, stderr, argv=argv)
+                or str(live_state.get("session_id") or "")
+            )
+            in_tok, out_tok, tot_tok = self.extract_usage(stdout, stderr)
+            if tot_tok == 0 and live_state.get("total_tokens"):
+                tot_tok = int(live_state["total_tokens"])
+
+            with log_lock:
+                log_fp.write(
+                    f"\n--- SUMMARY ---\n"
+                    f"EXIT_CODE: {exit_code}\n"
+                    f"ELAPSED_SEC: {elapsed:.2f}\n"
+                    f"SESSION_ID: {session_id}\n"
+                    f"TOKENS: input={in_tok} output={out_tok} total={tot_tok}\n"
+                )
+                log_fp.flush()
+        finally:
+            log_fp.close()
+
+        if cancelled:
+            return AgentResult(
+                success=False,
+                text="",
+                structured_json=None,
+                exit_code=exit_code,
+                elapsed_sec=elapsed,
+                raw_log_path=str(log_path),
+                error_message="Task was cancelled.",
+                backend=self.cfg.name,
+                model_id=model_id,
+                effort=effort,
+                session_id=session_id,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                total_tokens=tot_tok,
+            )
+
+        if stalled:
+            return AgentResult(
+                success=False,
+                text="",
+                structured_json=None,
+                exit_code=exit_code,
+                elapsed_sec=elapsed,
+                raw_log_path=str(log_path),
+                error_message=(
+                    f"CLI execution stalled with no output for {idle_timeout_sec}s "
+                    f"(elapsed {elapsed:.0f}s)."
+                ),
+                backend=self.cfg.name,
+                model_id=model_id,
+                effort=effort,
+                session_id=session_id,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                total_tokens=tot_tok,
+                stalled=True,
+            )
+
+        if timed_out:
+            return AgentResult(
+                success=False,
+                text="",
+                structured_json=None,
+                exit_code=exit_code,
+                elapsed_sec=elapsed,
+                raw_log_path=str(log_path),
+                error_message=f"CLI execution timed out after {timeout_sec}s.",
+                backend=self.cfg.name,
+                model_id=model_id,
+                effort=effort,
+                session_id=session_id,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                total_tokens=tot_tok,
+            )
+
+        parsed_text = self.parse_output(stdout, stderr, output_file)
+        if exit_code != 0:
+            err_tail = (stderr or parsed_text or stdout).strip()[-800:]
+            return AgentResult(
+                success=False,
+                text=parsed_text,
+                structured_json=None,
+                exit_code=exit_code,
+                elapsed_sec=elapsed,
+                raw_log_path=str(log_path),
+                error_message=f"CLI exited with code {exit_code}: {err_tail}",
+                backend=self.cfg.name,
+                model_id=model_id,
+                effort=effort,
+                session_id=session_id,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                total_tokens=tot_tok,
+            )
+
+        return AgentResult(
+            success=True,
+            text=parsed_text,
+            structured_json=_try_parse_json_dict(parsed_text),
+            exit_code=exit_code,
+            elapsed_sec=elapsed,
+            raw_log_path=str(log_path),
+            backend=self.cfg.name,
+            model_id=model_id,
+            effort=effort,
+            session_id=session_id,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            total_tokens=tot_tok,
+        )
+
+    @staticmethod
+    def _terminate_process_group(pid: int) -> None:
+        try:
+            os.killpg(pid, signal.SIGTERM)
+            time.sleep(0.5)
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _try_parse_json_dict(text: str) -> dict | None:
+    stripped = text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            val = json.loads(stripped)
+            if isinstance(val, dict):
+                return val
+        except json.JSONDecodeError:
+            pass
+    return None

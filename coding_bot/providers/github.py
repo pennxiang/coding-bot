@@ -1,0 +1,252 @@
+"""GitHub REST API provider."""
+
+from __future__ import annotations
+
+import json
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any
+
+from coding_bot.config import ProviderConfig
+from coding_bot.models import Comment, IssueOrPR
+from coding_bot.providers.base import ForgeProvider, ProviderError
+
+_ISSUE_NUM_RE = re.compile(r"/issues/(\d+)$")
+
+
+class GitHubProvider(ForgeProvider):
+    """REST client for GitHub (github.com or GitHub Enterprise)."""
+
+    def __init__(self, cfg: ProviderConfig, token: str, timeout_sec: int = 20) -> None:
+        self.cfg = cfg
+        self.token = token
+        self.timeout_sec = timeout_sec
+        self.base_url = cfg.base_url.rstrip("/")
+
+    def _build_url(self, endpoint: str, query: dict[str, Any] | None = None) -> str:
+        clean = endpoint.lstrip("/")
+        url = f"{self.base_url}/{clean}"
+        if query:
+            url = f"{url}?{urllib.parse.urlencode(query)}"
+        return url
+
+    def _request(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        query: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> Any:
+        url = self._build_url(endpoint, query=query)
+        data: bytes | None = None
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "coding-bot/0.2",
+        }
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw.strip() else None
+        except urllib.error.HTTPError as exc:
+            body_text = exc.read().decode("utf-8", errors="replace")
+            raise ProviderError(
+                f"GitHub API {method} {endpoint} failed ({exc.code}): {body_text[:300]}",
+                status_code=exc.code,
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise ProviderError(f"GitHub API {method} {endpoint} network error: {exc.reason}") from exc
+
+    @staticmethod
+    def _parse_comment(item: dict[str, Any], fallback_issue_num: int = 0) -> Comment | None:
+        issue_num = fallback_issue_num
+        issue_url = str(item.get("issue_url") or "")
+        m = _ISSUE_NUM_RE.search(issue_url)
+        if m:
+            issue_num = int(m.group(1))
+        if issue_num <= 0:
+            return None
+        user = item.get("user") or {}
+        return Comment(
+            id=str(item.get("id", "")),
+            author=str(user.get("login") or ""),
+            body=str(item.get("body") or ""),
+            created_at=str(item.get("created_at") or ""),
+            updated_at=str(item.get("updated_at") or ""),
+            issue_number=issue_num,
+            html_url=str(item.get("html_url") or ""),
+            is_pr_hint="/pull/" in str(item.get("html_url") or ""),
+        )
+
+    def check_auth(self) -> str:
+        data = self._request("GET", "/user")
+        return str((data or {}).get("login") or "")
+
+    @staticmethod
+    def _sort_key(comment: Comment) -> tuple[float, int]:
+        ts = 0.0
+        raw = (comment.created_at or "").strip()
+        if raw:
+            try:
+                norm = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+                dt = datetime.fromisoformat(norm)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                ts = dt.astimezone(timezone.utc).timestamp()
+            except ValueError:
+                pass
+        return (ts, int(comment.id) if comment.id.isdigit() else 0)
+
+    def list_recent_comments(
+        self, repo_slug: str, since_iso: str, limit: int = 50
+    ) -> list[Comment]:
+        owner, repo = repo_slug.split("/", 1)
+        per_page = max(1, min(limit, 100))
+        max_pages = 20
+        seen_ids: set[str] = set()
+        comments: list[Comment] = []
+
+        for page in range(1, max_pages + 1):
+            query: dict[str, Any] = {"since": since_iso, "per_page": per_page}
+            if page > 1:
+                query["page"] = page
+            data = self._request(
+                "GET",
+                f"/repos/{owner}/{repo}/issues/comments",
+                query=query,
+            )
+            batch = data or []
+            if not batch:
+                break
+            for item in batch:
+                parsed = self._parse_comment(item)
+                if parsed is not None and parsed.id not in seen_ids:
+                    seen_ids.add(parsed.id)
+                    comments.append(parsed)
+            if len(batch) < per_page:
+                break
+
+        comments.sort(key=self._sort_key)
+        return comments
+
+    def get_issue_or_pr(self, repo_slug: str, number: int) -> IssueOrPR:
+        owner, repo = repo_slug.split("/", 1)
+        issue = self._request("GET", f"/repos/{owner}/{repo}/issues/{number}")
+        if "pull_request" in (issue or {}):
+            pr = self._request("GET", f"/repos/{owner}/{repo}/pulls/{number}")
+            user = pr.get("user") or {}
+            head = pr.get("head") or {}
+            base = pr.get("base") or {}
+            head_repo = head.get("repo") or {}
+            base_repo = base.get("repo") or {}
+            return IssueOrPR(
+                number=int(pr.get("number", number)),
+                title=str(pr.get("title") or ""),
+                body=str(pr.get("body") or ""),
+                author=str(user.get("login") or ""),
+                is_pr=True,
+                state=str(pr.get("state") or "open"),
+                html_url=str(pr.get("html_url") or ""),
+                head_branch=str(head.get("ref") or ""),
+                head_sha=str(head.get("sha") or ""),
+                base_branch=str(base.get("ref") or ""),
+                base_sha=str(base.get("sha") or ""),
+                head_clone_url=str(head_repo.get("clone_url") or self.repo_clone_url(repo_slug)),
+                base_clone_url=str(base_repo.get("clone_url") or self.repo_clone_url(repo_slug)),
+            )
+
+        repo_info = self._request("GET", f"/repos/{owner}/{repo}")
+        default_branch = str((repo_info or {}).get("default_branch") or "main")
+        clone_url = str((repo_info or {}).get("clone_url") or self.repo_clone_url(repo_slug))
+        user = (issue or {}).get("user") or {}
+        return IssueOrPR(
+            number=int(issue.get("number", number)),
+            title=str(issue.get("title") or ""),
+            body=str(issue.get("body") or ""),
+            author=str(user.get("login") or ""),
+            is_pr=False,
+            state=str(issue.get("state") or "open"),
+            html_url=str(issue.get("html_url") or ""),
+            base_branch=default_branch,
+            base_clone_url=clone_url,
+            head_clone_url=clone_url,
+        )
+
+    def list_thread_comments(
+        self, repo_slug: str, number: int, limit: int = 30
+    ) -> list[Comment]:
+        owner, repo = repo_slug.split("/", 1)
+        data = self._request(
+            "GET",
+            f"/repos/{owner}/{repo}/issues/{number}/comments",
+            query={"per_page": min(limit, 100)},
+        )
+        comments: list[Comment] = []
+        for item in data or []:
+            parsed = self._parse_comment(item, fallback_issue_num=number)
+            if parsed is not None:
+                comments.append(parsed)
+        return comments[-limit:]
+
+    def post_comment(self, repo_slug: str, number: int, body: str) -> str:
+        owner, repo = repo_slug.split("/", 1)
+        res = self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/issues/{number}/comments",
+            payload={"body": body},
+        )
+        return str((res or {}).get("id") or "")
+
+    def update_comment(
+        self,
+        repo_slug: str,
+        comment_id: str,
+        body: str,
+        fallback_issue_number: int | None = None,
+    ) -> str:
+        owner, repo = repo_slug.split("/", 1)
+        try:
+            res = self._request(
+                "PATCH",
+                f"/repos/{owner}/{repo}/issues/comments/{comment_id}",
+                payload={"body": body},
+            )
+            return str((res or {}).get("id") or comment_id)
+        except ProviderError as exc:
+            if exc.status_code in (403, 404, 405) and fallback_issue_number is not None:
+                return self.post_comment(repo_slug, fallback_issue_number, body)
+            raise
+
+    def create_draft_pr(
+        self, repo_slug: str, title: str, body: str, head: str, base: str
+    ) -> tuple[int, str]:
+        owner, repo = repo_slug.split("/", 1)
+        res = self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/pulls",
+            payload={
+                "title": title,
+                "body": body,
+                "head": head,
+                "base": base,
+                "draft": True,
+            },
+        )
+        return int(res["number"]), str(res.get("html_url") or "")
+
+    def repo_clone_url(self, repo_slug: str) -> str:
+        if self.base_url == "https://api.github.com":
+            return f"https://github.com/{repo_slug}.git"
+        # Enterprise GitHub: strip /api/v3 if present
+        web_base = re.sub(r"/api/v3$", "", self.base_url)
+        return f"{web_base}/{repo_slug}.git"

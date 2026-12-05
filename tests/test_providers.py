@@ -1,0 +1,244 @@
+"""Tests for GiteaProvider and GitHubProvider HTTP behavior."""
+
+from __future__ import annotations
+
+import io
+import json
+import unittest
+import urllib.error
+from unittest import mock
+
+from coding_bot.config import ProviderConfig
+from coding_bot.providers.gitea import GiteaProvider
+from coding_bot.providers.github import GitHubProvider
+
+
+class _FakeResp:
+    def __init__(self, data: object) -> None:
+        self._raw = json.dumps(data).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args) -> None:
+        return None
+
+
+class ProviderTests(unittest.TestCase):
+    def test_gitea_subpath_url_patch_fallback_and_draft_pr(self) -> None:
+        cfg = ProviderConfig(
+            name="gitea",
+            type="gitea",
+            base_url="https://git.example.com/gitea",
+            allowed_users=("alice",),
+            token_env="TOK",
+            draft_title_prefix="WIP: ",
+        )
+        provider = GiteaProvider(cfg, "pat-123")
+
+        captured_urls: list[tuple[str, str]] = []
+
+        def fake_urlopen(req, timeout=20):
+            captured_urls.append((req.get_method(), req.full_url))
+            if req.get_method() == "GET" and "/issues/comments" in req.full_url:
+                return _FakeResp(
+                    [
+                        {
+                            "id": 99,
+                            "body": "@coding-bot review",
+                            "user": {"login": "alice"},
+                            "created_at": "2026-12-03T01:00:00Z",
+                            "updated_at": "2026-12-03T01:00:00Z",
+                            "pull_request_url": "https://git.example.com/gitea/org/repo/pulls/7",
+                        }
+                    ]
+                )
+            if req.get_method() == "PATCH":
+                raise urllib.error.HTTPError(
+                    req.full_url, 405, "Method Not Allowed", {}, io.BytesIO(b"nope")
+                )
+            if req.get_method() == "POST" and "/comments" in req.full_url:
+                return _FakeResp({"id": 100})
+            if req.get_method() == "POST" and "/pulls" in req.full_url:
+                body = json.loads(req.data.decode("utf-8"))
+                self.assertTrue(body["title"].startswith("WIP: "))
+                return _FakeResp({"number": 12, "html_url": "https://git.example.com/gitea/org/repo/pulls/12"})
+            raise AssertionError(f"Unexpected request: {req.get_method()} {req.full_url}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            comments = provider.list_recent_comments("org/repo", "2026-12-03T00:00:00Z")
+            self.assertEqual(len(comments), 1)
+            self.assertEqual(comments[0].issue_number, 7)
+            self.assertTrue(
+                captured_urls[0][1].startswith("https://git.example.com/gitea/api/v1/repos/org/repo/issues/comments")
+            )
+
+            new_id = provider.update_comment("org/repo", "99", "updated", fallback_issue_number=7)
+            self.assertEqual(new_id, "100")
+
+            pr_num, pr_url = provider.create_draft_pr("org/repo", "Fix bug", "body", "fix-br", "main")
+            self.assertEqual(pr_num, 12)
+            self.assertIn("/pulls/12", pr_url)
+
+    def test_github_headers_and_draft_pr(self) -> None:
+        cfg = ProviderConfig(
+            name="gh",
+            type="github",
+            base_url="https://api.github.com",
+            allowed_users=("alice",),
+            token_env="TOK",
+        )
+        provider = GitHubProvider(cfg, "ghp-secret")
+
+        def fake_urlopen(req, timeout=20):
+            self.assertEqual(req.headers.get("Authorization"), "Bearer ghp-secret")
+            body = json.loads(req.data.decode("utf-8"))
+            self.assertTrue(body["draft"])
+            return _FakeResp({"number": 5, "html_url": "https://github.com/org/repo/pull/5"})
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            num, url = provider.create_draft_pr("org/repo", "Feat", "body", "feat-br", "main")
+            self.assertEqual(num, 5)
+            self.assertTrue(url.endswith("/pull/5"))
+
+    def test_gitea_via_tea_api_get_404_fallback_and_post(self) -> None:
+        cfg = ProviderConfig(
+            name="my_gitea",
+            type="gitea",
+            base_url="https://git.example.com/gitea",
+            allowed_users=("alice",),
+            tea_login="my-gitea",
+            tea_bin="tea",
+            draft_title_prefix="WIP: ",
+        )
+        provider = GiteaProvider(cfg, "tea-tok")
+        calls: list[tuple[list[str], str | None]] = []
+
+        def fake_run(cmd, input=None, capture_output=True, text=True, timeout=20, check=False):
+            calls.append((cmd, input))
+            endpoint = cmd[-1]
+            method = cmd[cmd.index("-X") + 1]
+            if endpoint == "/user":
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({"login": "alice"}),
+                    stderr="HTTP/2.0 200 OK\n",
+                )
+            if endpoint == "/repos/org/repo/pulls/42":
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({"message": "not found"}),
+                    stderr="HTTP/2.0 404 Not Found\n",
+                )
+            if endpoint == "/repos/org/repo/issues/42":
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "number": 42,
+                            "title": "Issue title",
+                            "body": "desc",
+                            "state": "open",
+                            "user": {"login": "alice"},
+                            "html_url": "https://git.example.com/gitea/org/repo/issues/42",
+                        }
+                    ),
+                    stderr="HTTP/2.0 200 OK\n",
+                )
+            if endpoint == "/repos/org/repo":
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "default_branch": "main",
+                            "clone_url": "https://git.example.com/gitea/org/repo.git",
+                        }
+                    ),
+                    stderr="HTTP/2.0 200 OK\n",
+                )
+            if method == "PATCH":
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({"message": "method not allowed"}),
+                    stderr="HTTP/2.0 405 Method Not Allowed\n",
+                )
+            if method == "POST" and endpoint == "/repos/org/repo/issues/42/comments":
+                body = json.loads(input or "{}")
+                self.assertEqual(body["body"], "updated")
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({"id": 777}),
+                    stderr="HTTP/2.0 201 Created\n",
+                )
+            raise AssertionError(f"Unexpected tea api call: {cmd}")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            self.assertEqual(provider.check_auth(), "alice")
+            issue = provider.get_issue_or_pr("org/repo", 42)
+            self.assertFalse(issue.is_pr)
+            self.assertEqual(issue.number, 42)
+            self.assertEqual(issue.base_branch, "main")
+
+            new_id = provider.update_comment("org/repo", "99", "updated", fallback_issue_number=42)
+            self.assertEqual(new_id, "777")
+            self.assertEqual(calls[0][0][:4], ["tea", "api", "--login", "my-gitea"])
+
+    def test_gitea_list_recent_comments_paginates_and_sorts_utc(self) -> None:
+        cfg = ProviderConfig(
+            name="gitea",
+            type="gitea",
+            base_url="https://git.example.com/gitea",
+            allowed_users=("alice",),
+            token_env="TOK",
+        )
+        provider = GiteaProvider(cfg, "pat-123")
+        seen_urls: list[str] = []
+
+        def fake_urlopen(req, timeout=20):
+            seen_urls.append(req.full_url)
+            if "page=2" in req.full_url:
+                return _FakeResp(
+                    [
+                        {
+                            "id": 203,
+                            "body": "@coding-bot 分析",
+                            "user": {"login": "alice"},
+                            "created_at": "2026-12-04T17:27:54+08:00",
+                            "updated_at": "2026-12-04T17:27:54+08:00",
+                            "issue_url": "https://git.example.com/gitea/org/repo/issues/10",
+                        }
+                    ]
+                )
+            return _FakeResp(
+                [
+                    {
+                        "id": 201,
+                        "body": "earlier utc",
+                        "user": {"login": "other"},
+                        "created_at": "2026-12-04T09:30:00Z",
+                        "updated_at": "2026-12-04T09:30:00Z",
+                        "issue_url": "https://git.example.com/gitea/org/repo/issues/10",
+                    },
+                    {
+                        "id": 202,
+                        "body": "older cst",
+                        "user": {"login": "other"},
+                        "created_at": "2026-12-04T17:00:00+08:00",
+                        "updated_at": "2026-12-04T17:00:00+08:00",
+                        "issue_url": "https://git.example.com/gitea/org/repo/issues/10",
+                    },
+                ]
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            comments = provider.list_recent_comments("org/repo", "2026-12-04T08:00:00Z", limit=2)
+
+        self.assertEqual(len(seen_urls), 2)
+        self.assertEqual([c.id for c in comments], ["202", "203", "201"])
+
+
+if __name__ == "__main__":
+    unittest.main()

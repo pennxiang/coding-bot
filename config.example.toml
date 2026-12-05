@@ -1,0 +1,162 @@
+# coding-bot configuration example
+# Run `coding-bot init` or copy to config.toml (gitignored) and fill in your username,
+# persona/triggers, token source, repositories, and real model IDs.
+
+[general]
+# Display name used in reply titles (customize freely, e.g. "Coding Bot")
+bot_name = "Coding Bot"
+# Comment trigger prefixes (case-insensitive, first non-empty line)
+triggers = ["@coding-bot", "@bot"]
+reply_marker = "<!-- coding-bot -->"
+branch_prefix = "coding-bot"
+poll_interval_sec = 15
+default_backend = "agy"
+default_effort = "high"
+default_timeout_sec = 900
+work_root = "~/.coding-bot"
+# Parent directories containing local sibling git repos for dynamic cross-repo analysis/dev:
+workspace_roots = ["~/work"]
+# Optional user directory overriding built-in prompts (matching relative paths like `review/quality.md`):
+# prompts_dir = "~/.coding-bot/prompts"
+# Automatically pass --dangerously-skip-permissions on explicit write modes (`fix`/`dev`):
+skip_permissions_on_write = true
+# Concurrency: per-(repo, issue) serial; different PRs/Issues in the same repo run in parallel:
+max_concurrent_jobs = 4
+max_concurrent_write_jobs = 2
+# Separate stall timeout (seconds with zero streaming output) from long wall-clock timeouts below:
+idle_timeout_sec = 1200
+# Optional daily circuit breakers (0 = unlimited):
+max_daily_jobs = 0
+max_daily_tokens = 0
+# Subscription quota warning threshold (% remaining from `agy usage --json`):
+quota_warn_threshold_pct = 15
+quota_check_interval_sec = 900
+# Lifecycle GC bounded by Issue/PR close state + log retention TTL:
+gc_interval_sec = 600
+log_retention_days = 14
+# How to clean bot-created CLI sessions on Issue/PR close ("delete" | "compact" | "keep"):
+session_cleanup = "delete"
+confidence_threshold = 80
+git_clone_timeout_sec = 1800
+
+[general.mode_defaults.ask]
+effort = "medium"
+timeout_sec = 600
+
+[general.mode_defaults.review]
+effort = "high"
+timeout_sec = 900
+
+[general.mode_defaults.debug]
+effort = "high"
+timeout_sec = 900
+
+[general.mode_defaults.plan]
+effort = "high"
+timeout_sec = 900
+
+[general.mode_defaults.fix]
+effort = "high"
+timeout_sec = 3600
+
+[general.mode_defaults.dev]
+effort = "high"
+timeout_sec = 7200
+
+# ---- Optional Out-of-Band Notifications (Telegram Live Cards / Webhook) ----
+# Keeps Gitea/GitHub clean (placeholder + final result only) while streaming progress to Telegram.
+# [notifications]
+# progress_interval_sec = 45
+#
+# [notifications.telegram]
+# chat_id = "123456789"
+# bot_token_env = "CODING_BOT_TELEGRAM_TOKEN"
+# bot_token_keychain = "coding-bot-telegram"
+# silent_progress = true
+#
+# [notifications.webhook]
+# url = "https://example.com/webhook"
+# events = ["started", "finished", "failed", "quota_warning"]
+
+# ---- Optional Personal WeChat ClawBot (Tencent iLink Bot API, zero extra deps) ----
+# Run `python3 -m coding_bot weixin-login --config config.toml` to scan QR and bind.
+# Supports bidirectional DM commands (`status`, `usage`, `cancel`, `your-repo #123 ask ...`)
+# plus best-effort finish/quota alerts while context_token is active.
+# [weixin]
+# enabled = true
+# api_base_url = "https://ilinkai.weixin.qq.com"
+# credentials_path = "~/.coding-bot/weixin-auth.json"
+# bot_token_keychain = "coding-bot-weixin"
+# allowed_user_ids = []  # Empty defaults to the owner user_id from QR login
+# notify_on_finish = true
+# chat_enabled = true          # Pure natural-language read-only assistant in WeChat DM
+# chat_backend = "agy"         # Locked to agy (avoid consumer Claude subscription for 24/7 bots)
+# chat_effort = "medium"
+# chat_timeout_sec = 300
+# chat_session_ttl_hours = 24
+
+# ---- Git Forge Providers ----
+[providers.my_gitea]
+type = "gitea"
+# Supports subpath URLs like https://host/gitea (REST API v1: <base_url>/api/v1/...)
+base_url = "https://git.example.com/gitea"
+# Strict security whitelist: only comments from these users can trigger the bot
+allowed_users = ["your-gitea-username"]
+# Token resolution order: env var -> macOS Keychain -> tea CLI login
+token_env = "CODING_BOT_GITEA_TOKEN"
+token_keychain = "coding-bot-gitea"
+# Or use an existing `tea` CLI login:
+# tea_login = "my-gitea"
+# tea_bin = "tea"
+draft_title_prefix = "WIP: "
+
+# Optional GitHub provider example:
+# [providers.personal_github]
+# type = "github"
+# base_url = "https://api.github.com"
+# allowed_users = ["your-github-username"]
+# token_env = "CODING_BOT_GITHUB_TOKEN"
+# token_keychain = "coding-bot-github"
+
+# ---- Watched Repositories ----
+[[repos]]
+provider = "my_gitea"
+slug = "your-org/your-repo"
+# Optional existing local clone path (reuses local object store + isolated temp worktrees, no bare clone):
+# local_path = "~/work/your-repo"
+protected_branches = ["main", "master", "release/*"]
+allow_push_others_pr = false
+# Optional explicit PR template paths (auto-discovery + index expansion also run):
+# pr_templates = [".gitea/PULL_REQUEST_TEMPLATE.md"]
+# Optional custom review comment formatter executable receiving payload JSON on stdin:
+# comment_formatter_cmd = ""
+
+# ---- Headless CLI Backends ----
+[agents.agy]
+bin = "agy"
+default_model = "neon"
+
+[agents.agy.model_aliases]
+# Replace values with exact slugs from `agy models`:
+neon = "gemini-4-neon"
+neno = "gemini-4-neon"
+carbon = "gemini-4-carbon"
+hydrogen = "gemini-4-hydrogen"
+
+[agents.claude]
+bin = "claude"
+default_model = "sonnet"
+max_budget_usd = 5.0
+
+[agents.claude.model_aliases]
+sonnet = "sonnet"
+opus = "opus"
+haiku = "haiku"
+
+[agents.codex]
+bin = "codex"
+default_model = "gpt5"
+
+[agents.codex.model_aliases]
+gpt5 = "gpt-5"
+o3 = "o3"

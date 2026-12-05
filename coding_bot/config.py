@@ -1,0 +1,740 @@
+"""Configuration loading and fail-fast validation."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+VALID_PROVIDER_TYPES = ("gitea", "github")
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+VALID_SESSION_CLEANUP = ("delete", "compact", "keep")
+_BRANCH_PREFIX_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+DEFAULT_MODE_DEFAULTS: dict[str, tuple[str, int]] = {
+    "ask": ("medium", 600),
+    "review": ("high", 900),
+    "plan": ("high", 900),
+    "debug": ("high", 900),
+    "fix": ("high", 3600),
+    "dev": ("high", 7200),
+}
+
+
+class ConfigError(ValueError):
+    """Raised when configuration or secret resolution is invalid."""
+
+
+@dataclass(frozen=True)
+class ModeDefaultsConfig:
+    """Per-mode default effort and timeout."""
+
+    effort: str
+    timeout_sec: int
+
+
+@dataclass(frozen=True)
+class TelegramNotificationConfig:
+    """Telegram Bot API settings for out-of-band live status cards and alerts."""
+
+    chat_id: str
+    bot_token_env: str = ""
+    bot_token_keychain: str = ""
+    api_base_url: str = "https://api.telegram.org"
+    silent_progress: bool = True
+
+
+@dataclass(frozen=True)
+class WebhookNotificationConfig:
+    """Generic HTTP webhook notification settings (Bark / Feishu / WeCom / Slack)."""
+
+    url: str
+    events: tuple[str, ...] = ("started", "finished", "failed", "quota_warning")
+
+
+@dataclass(frozen=True)
+class NotificationsConfig:
+    """Out-of-band progress and alerting configuration."""
+
+    progress_interval_sec: int = 45
+    telegram: TelegramNotificationConfig | None = None
+    webhook: WebhookNotificationConfig | None = None
+
+
+@dataclass(frozen=True)
+class WeixinConfig:
+    """Personal WeChat ClawBot (Tencent iLink Bot HTTP protocol) channel & notifier."""
+
+    enabled: bool = False
+    api_base_url: str = "https://ilinkai.weixin.qq.com"
+    credentials_path: Path = Path("~/.coding-bot/weixin-auth.json")
+    bot_token_env: str = ""
+    bot_token_keychain: str = ""
+    allowed_user_ids: tuple[str, ...] = ()
+    notify_on_finish: bool = True
+    channel_version: str = "1.0.2"
+    poll_timeout_sec: int = 40
+    chat_enabled: bool = True
+    chat_backend: str = "agy"
+    chat_model: str = ""
+    chat_effort: str = "medium"
+    chat_timeout_sec: int = 300
+    chat_session_ttl_hours: int = 24
+
+
+@dataclass(frozen=True)
+class GeneralConfig:
+    """Top-level general daemon settings."""
+
+    triggers: tuple[str, ...]
+    reply_marker: str
+    poll_interval_sec: int
+    default_backend: str
+    default_effort: str
+    default_timeout_sec: int
+    work_root: Path
+    bot_name: str = "Coding Bot"
+    branch_prefix: str = "coding-bot"
+    prompts_dir: Path | None = None
+    workspace_roots: tuple[Path, ...] = ()
+    skip_permissions_on_write: bool = True
+    max_concurrent_jobs: int = 4
+    max_concurrent_write_jobs: int = 2
+    idle_timeout_sec: int = 1200
+    max_daily_jobs: int = 0
+    max_daily_tokens: int = 0
+    quota_warn_threshold_pct: int = 15
+    quota_check_interval_sec: int = 900
+    gc_interval_sec: int = 600
+    log_retention_days: int = 14
+    session_cleanup: str = "delete"
+    confidence_threshold: int = 80
+    git_clone_timeout_sec: int = 1200
+    mode_defaults: dict[str, ModeDefaultsConfig] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    """Configuration for a Git forge instance (Gitea or GitHub)."""
+
+    name: str
+    type: str
+    base_url: str
+    allowed_users: tuple[str, ...]
+    token_env: str = ""
+    token_keychain: str = ""
+    tea_login: str = ""
+    tea_bin: str = "tea"
+    draft_title_prefix: str = "WIP: "
+
+
+@dataclass(frozen=True)
+class RepoConfig:
+    """Watched repository configuration."""
+
+    provider: str
+    slug: str
+    poll_interval_sec: int | None = None
+    default_backend: str | None = None
+    protected_branches: tuple[str, ...] = ("main", "master", "release/*")
+    allow_push_others_pr: bool = False
+    pr_templates: tuple[str, ...] = ()
+    comment_formatter_cmd: str = ""
+    local_path: Path | None = None
+
+    @property
+    def repo_key(self) -> str:
+        return f"{self.provider}:{self.slug}"
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    """Configuration for one headless CLI backend."""
+
+    name: str
+    bin: str
+    default_model: str
+    model_aliases: dict[str, str] = field(default_factory=dict)
+    max_budget_usd: float | None = None
+    extra_args: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """Root validated application configuration."""
+
+    general: GeneralConfig
+    providers: dict[str, ProviderConfig]
+    repos: tuple[RepoConfig, ...]
+    agents: dict[str, AgentConfig]
+    notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
+    weixin: WeixinConfig | None = None
+
+    def get_mode_defaults(self, mode: str) -> ModeDefaultsConfig:
+        if mode in self.general.mode_defaults:
+            return self.general.mode_defaults[mode]
+        effort, timeout = DEFAULT_MODE_DEFAULTS.get(
+            mode, (self.general.default_effort, self.general.default_timeout_sec)
+        )
+        return ModeDefaultsConfig(effort=effort, timeout_sec=timeout)
+
+
+def _require_non_empty_str(mapping: dict[str, Any], key: str, ctx: str) -> str:
+    val = mapping.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise ConfigError(f"{ctx}: '{key}' must be a non-empty string")
+    return val.strip()
+
+
+def _parse_mode_defaults(raw_modes: Any) -> dict[str, ModeDefaultsConfig]:
+    result: dict[str, ModeDefaultsConfig] = {
+        mode: ModeDefaultsConfig(effort=effort, timeout_sec=timeout)
+        for mode, (effort, timeout) in DEFAULT_MODE_DEFAULTS.items()
+    }
+    if raw_modes is None:
+        return result
+    if not isinstance(raw_modes, dict):
+        raise ConfigError("[general.mode_defaults] must be a table")
+    for mode, cfg in raw_modes.items():
+        if not isinstance(cfg, dict):
+            raise ConfigError(f"[general.mode_defaults.{mode}] must be a table")
+        base_effort, base_timeout = DEFAULT_MODE_DEFAULTS.get(mode, ("high", 900))
+        effort = cfg.get("effort", base_effort)
+        timeout = cfg.get("timeout_sec", base_timeout)
+        if effort not in VALID_EFFORTS:
+            raise ConfigError(
+                f"[general.mode_defaults.{mode}].effort must be one of {VALID_EFFORTS}"
+            )
+        if not isinstance(timeout, int) or timeout <= 0:
+            raise ConfigError(
+                f"[general.mode_defaults.{mode}].timeout_sec must be a positive integer"
+            )
+        result[mode] = ModeDefaultsConfig(effort=effort, timeout_sec=timeout)
+    return result
+
+
+def _parse_notifications(raw_notif: Any) -> NotificationsConfig:
+    if raw_notif is None:
+        return NotificationsConfig()
+    if not isinstance(raw_notif, dict):
+        raise ConfigError("[notifications] must be a table")
+
+    progress_interval = raw_notif.get("progress_interval_sec", 45)
+    if not isinstance(progress_interval, int) or progress_interval <= 0:
+        raise ConfigError("[notifications].progress_interval_sec must be a positive integer")
+
+    tg_cfg: TelegramNotificationConfig | None = None
+    raw_tg = raw_notif.get("telegram")
+    if raw_tg is not None:
+        if not isinstance(raw_tg, dict):
+            raise ConfigError("[notifications.telegram] must be a table")
+        chat_id = str(raw_tg.get("chat_id", "")).strip()
+        if not chat_id:
+            raise ConfigError("[notifications.telegram].chat_id must be non-empty")
+        token_env = str(raw_tg.get("bot_token_env", "")).strip()
+        token_keychain = str(raw_tg.get("bot_token_keychain", "")).strip()
+        if not token_env and not token_keychain:
+            raise ConfigError(
+                "[notifications.telegram] must specify bot_token_env or bot_token_keychain"
+            )
+        api_base = str(raw_tg.get("api_base_url", "https://api.telegram.org")).strip().rstrip("/")
+        silent_progress = raw_tg.get("silent_progress", True)
+        if not isinstance(silent_progress, bool):
+            raise ConfigError("[notifications.telegram].silent_progress must be a boolean")
+        tg_cfg = TelegramNotificationConfig(
+            chat_id=chat_id,
+            bot_token_env=token_env,
+            bot_token_keychain=token_keychain,
+            api_base_url=api_base or "https://api.telegram.org",
+            silent_progress=silent_progress,
+        )
+
+    wh_cfg: WebhookNotificationConfig | None = None
+    raw_wh = raw_notif.get("webhook")
+    if raw_wh is not None:
+        if not isinstance(raw_wh, dict):
+            raise ConfigError("[notifications.webhook] must be a table")
+        url = _require_non_empty_str(raw_wh, "url", "[notifications.webhook]")
+        events_raw = raw_wh.get("events", ["started", "finished", "failed", "quota_warning"])
+        if not isinstance(events_raw, list) or not all(
+            isinstance(e, str) and e.strip() for e in events_raw
+        ):
+            raise ConfigError("[notifications.webhook].events must be a list of strings")
+        wh_cfg = WebhookNotificationConfig(
+            url=url,
+            events=tuple(e.strip().lower() for e in events_raw),
+        )
+
+    return NotificationsConfig(
+        progress_interval_sec=progress_interval,
+        telegram=tg_cfg,
+        webhook=wh_cfg,
+    )
+
+
+def _parse_weixin(raw_wx: Any, work_root: Path) -> WeixinConfig | None:
+    if raw_wx is None:
+        return None
+    if not isinstance(raw_wx, dict):
+        raise ConfigError("[weixin] must be a table")
+    enabled = raw_wx.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError("[weixin].enabled must be a boolean")
+    api_base = str(raw_wx.get("api_base_url", "https://ilinkai.weixin.qq.com")).strip().rstrip("/")
+    creds_raw = str(raw_wx.get("credentials_path", str(work_root / "weixin-auth.json"))).strip()
+    token_env = str(raw_wx.get("bot_token_env", "")).strip()
+    token_keychain = str(raw_wx.get("bot_token_keychain", "")).strip()
+    allowed_raw = raw_wx.get("allowed_user_ids", [])
+    if not isinstance(allowed_raw, list) or not all(
+        isinstance(u, str) and u.strip() for u in allowed_raw
+    ):
+        raise ConfigError("[weixin].allowed_user_ids must be a list of strings")
+    notify_on_finish = raw_wx.get("notify_on_finish", True)
+    if not isinstance(notify_on_finish, bool):
+        raise ConfigError("[weixin].notify_on_finish must be a boolean")
+    channel_version = str(raw_wx.get("channel_version", "1.0.2")).strip() or "1.0.2"
+    poll_timeout = raw_wx.get("poll_timeout_sec", 40)
+    if not isinstance(poll_timeout, int) or poll_timeout <= 0:
+        raise ConfigError("[weixin].poll_timeout_sec must be a positive integer")
+    chat_enabled = raw_wx.get("chat_enabled", True)
+    if not isinstance(chat_enabled, bool):
+        raise ConfigError("[weixin].chat_enabled must be a boolean")
+    chat_backend = str(raw_wx.get("chat_backend", "agy")).strip().lower() or "agy"
+    chat_model = str(raw_wx.get("chat_model", "")).strip()
+    chat_effort = str(raw_wx.get("chat_effort", "medium")).strip().lower() or "medium"
+    if chat_effort not in VALID_EFFORTS:
+        raise ConfigError(f"[weixin].chat_effort must be one of {VALID_EFFORTS}")
+    chat_timeout_sec = raw_wx.get("chat_timeout_sec", 300)
+    if not isinstance(chat_timeout_sec, int) or chat_timeout_sec <= 0:
+        raise ConfigError("[weixin].chat_timeout_sec must be a positive integer")
+    chat_session_ttl_hours = raw_wx.get("chat_session_ttl_hours", 24)
+    if not isinstance(chat_session_ttl_hours, int) or chat_session_ttl_hours < 0:
+        raise ConfigError("[weixin].chat_session_ttl_hours must be a non-negative integer")
+
+    return WeixinConfig(
+        enabled=enabled,
+        api_base_url=api_base or "https://ilinkai.weixin.qq.com",
+        credentials_path=Path(creds_raw).expanduser(),
+        bot_token_env=token_env,
+        bot_token_keychain=token_keychain,
+        allowed_user_ids=tuple(u.strip() for u in allowed_raw),
+        notify_on_finish=notify_on_finish,
+        channel_version=channel_version,
+        poll_timeout_sec=poll_timeout,
+        chat_enabled=chat_enabled,
+        chat_backend=chat_backend,
+        chat_model=chat_model,
+        chat_effort=chat_effort,
+        chat_timeout_sec=chat_timeout_sec,
+        chat_session_ttl_hours=chat_session_ttl_hours,
+    )
+
+
+def load_config(path: str | Path) -> AppConfig:
+    """Load and strictly validate config.toml."""
+    cfg_path = Path(path).expanduser()
+    if not cfg_path.is_file():
+        raise ConfigError(f"Config file not found: {cfg_path}")
+    try:
+        raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Invalid TOML in {cfg_path}: {exc}") from exc
+
+    general_raw = raw.get("general")
+    if not isinstance(general_raw, dict):
+        raise ConfigError("Missing [general] section")
+
+    triggers_raw = general_raw.get("triggers")
+    if (
+        not isinstance(triggers_raw, list)
+        or not triggers_raw
+        or not all(isinstance(t, str) and t.strip() for t in triggers_raw)
+    ):
+        raise ConfigError("[general].triggers must be a non-empty list of strings")
+
+    reply_marker = _require_non_empty_str(general_raw, "reply_marker", "[general]")
+    poll_interval_sec = general_raw.get("poll_interval_sec", 15)
+    if not isinstance(poll_interval_sec, int) or poll_interval_sec <= 0:
+        raise ConfigError("[general].poll_interval_sec must be a positive integer")
+
+    default_backend = _require_non_empty_str(general_raw, "default_backend", "[general]")
+    default_effort = _require_non_empty_str(general_raw, "default_effort", "[general]")
+    if default_effort not in VALID_EFFORTS:
+        raise ConfigError(f"[general].default_effort must be one of {VALID_EFFORTS}")
+
+    default_timeout_sec = general_raw.get("default_timeout_sec", 900)
+    if not isinstance(default_timeout_sec, int) or default_timeout_sec <= 0:
+        raise ConfigError("[general].default_timeout_sec must be a positive integer")
+
+    work_root_str = _require_non_empty_str(general_raw, "work_root", "[general]")
+
+    bot_name_raw = general_raw.get("bot_name", "Coding Bot")
+    if not isinstance(bot_name_raw, str) or not bot_name_raw.strip():
+        raise ConfigError("[general].bot_name must be a non-empty string")
+    bot_name = bot_name_raw.strip()
+
+    branch_prefix_raw = general_raw.get("branch_prefix", "coding-bot")
+    if not isinstance(branch_prefix_raw, str) or not branch_prefix_raw.strip():
+        raise ConfigError("[general].branch_prefix must be a non-empty string")
+    branch_prefix = branch_prefix_raw.strip().strip("/")
+    if not branch_prefix or not _BRANCH_PREFIX_RE.match(branch_prefix) or ".." in branch_prefix:
+        raise ConfigError(
+            f"[general].branch_prefix '{branch_prefix_raw}' contains invalid git ref characters"
+        )
+
+    prompts_dir_raw = general_raw.get("prompts_dir")
+    prompts_dir: Path | None = None
+    if prompts_dir_raw is not None:
+        if not isinstance(prompts_dir_raw, str):
+            raise ConfigError("[general].prompts_dir must be a string path")
+        if prompts_dir_raw.strip():
+            prompts_dir = Path(prompts_dir_raw.strip()).expanduser()
+
+    workspace_roots_raw = general_raw.get("workspace_roots", [])
+    if not isinstance(workspace_roots_raw, list) or not all(
+        isinstance(p, str) and p.strip() for p in workspace_roots_raw
+    ):
+        raise ConfigError("[general].workspace_roots must be a list of non-empty path strings")
+    workspace_roots = tuple(Path(p.strip()).expanduser() for p in workspace_roots_raw)
+
+    skip_permissions_on_write = general_raw.get("skip_permissions_on_write", True)
+    if not isinstance(skip_permissions_on_write, bool):
+        raise ConfigError("[general].skip_permissions_on_write must be a boolean")
+
+    max_concurrent_jobs = general_raw.get("max_concurrent_jobs", 4)
+    if not isinstance(max_concurrent_jobs, int) or max_concurrent_jobs <= 0:
+        raise ConfigError("[general].max_concurrent_jobs must be a positive integer")
+
+    max_concurrent_write_jobs = general_raw.get("max_concurrent_write_jobs", 2)
+    if not isinstance(max_concurrent_write_jobs, int) or max_concurrent_write_jobs <= 0:
+        raise ConfigError("[general].max_concurrent_write_jobs must be a positive integer")
+
+    idle_timeout_sec = general_raw.get("idle_timeout_sec", 1200)
+    if not isinstance(idle_timeout_sec, int) or idle_timeout_sec < 0:
+        raise ConfigError("[general].idle_timeout_sec must be a non-negative integer")
+
+    max_daily_jobs = general_raw.get("max_daily_jobs", 0)
+    if not isinstance(max_daily_jobs, int) or max_daily_jobs < 0:
+        raise ConfigError("[general].max_daily_jobs must be a non-negative integer")
+
+    max_daily_tokens = general_raw.get("max_daily_tokens", 0)
+    if not isinstance(max_daily_tokens, int) or max_daily_tokens < 0:
+        raise ConfigError("[general].max_daily_tokens must be a non-negative integer")
+
+    quota_warn_threshold_pct = general_raw.get("quota_warn_threshold_pct", 15)
+    if (
+        not isinstance(quota_warn_threshold_pct, int)
+        or quota_warn_threshold_pct < 0
+        or quota_warn_threshold_pct > 100
+    ):
+        raise ConfigError("[general].quota_warn_threshold_pct must be an integer 0..100")
+
+    quota_check_interval_sec = general_raw.get("quota_check_interval_sec", 900)
+    if not isinstance(quota_check_interval_sec, int) or quota_check_interval_sec <= 0:
+        raise ConfigError("[general].quota_check_interval_sec must be a positive integer")
+
+    gc_interval_sec = general_raw.get("gc_interval_sec", 600)
+    if not isinstance(gc_interval_sec, int) or gc_interval_sec <= 0:
+        raise ConfigError("[general].gc_interval_sec must be a positive integer")
+
+    log_retention_days = general_raw.get("log_retention_days", 14)
+    if not isinstance(log_retention_days, int) or log_retention_days <= 0:
+        raise ConfigError("[general].log_retention_days must be a positive integer")
+
+    session_cleanup_raw = general_raw.get("session_cleanup", "delete")
+    if (
+        not isinstance(session_cleanup_raw, str)
+        or session_cleanup_raw.strip().lower() not in VALID_SESSION_CLEANUP
+    ):
+        raise ConfigError(f"[general].session_cleanup must be one of {VALID_SESSION_CLEANUP}")
+    session_cleanup = session_cleanup_raw.strip().lower()
+
+    confidence_threshold = general_raw.get("confidence_threshold", 80)
+    if (
+        not isinstance(confidence_threshold, int)
+        or confidence_threshold < 0
+        or confidence_threshold > 100
+    ):
+        raise ConfigError("[general].confidence_threshold must be an integer 0..100")
+
+    git_clone_timeout_sec = general_raw.get("git_clone_timeout_sec", 1200)
+    if not isinstance(git_clone_timeout_sec, int) or git_clone_timeout_sec <= 0:
+        raise ConfigError("[general].git_clone_timeout_sec must be a positive integer")
+
+    mode_defaults = _parse_mode_defaults(general_raw.get("mode_defaults"))
+
+    general = GeneralConfig(
+        triggers=tuple(t.strip() for t in triggers_raw),
+        reply_marker=reply_marker,
+        poll_interval_sec=poll_interval_sec,
+        default_backend=default_backend,
+        default_effort=default_effort,
+        default_timeout_sec=default_timeout_sec,
+        work_root=Path(work_root_str).expanduser(),
+        bot_name=bot_name,
+        branch_prefix=branch_prefix,
+        prompts_dir=prompts_dir,
+        workspace_roots=workspace_roots,
+        skip_permissions_on_write=skip_permissions_on_write,
+        max_concurrent_jobs=max_concurrent_jobs,
+        max_concurrent_write_jobs=max_concurrent_write_jobs,
+        idle_timeout_sec=idle_timeout_sec,
+        max_daily_jobs=max_daily_jobs,
+        max_daily_tokens=max_daily_tokens,
+        quota_warn_threshold_pct=quota_warn_threshold_pct,
+        quota_check_interval_sec=quota_check_interval_sec,
+        gc_interval_sec=gc_interval_sec,
+        log_retention_days=log_retention_days,
+        session_cleanup=session_cleanup,
+        confidence_threshold=confidence_threshold,
+        git_clone_timeout_sec=git_clone_timeout_sec,
+        mode_defaults=mode_defaults,
+    )
+
+    providers_raw = raw.get("providers")
+    if not isinstance(providers_raw, dict) or not providers_raw:
+        raise ConfigError("Missing or empty [providers] section")
+
+    providers: dict[str, ProviderConfig] = {}
+    for pname, pcfg in providers_raw.items():
+        if not isinstance(pcfg, dict):
+            raise ConfigError(f"[providers.{pname}] must be a table")
+        ptype = _require_non_empty_str(pcfg, "type", f"[providers.{pname}]").lower()
+        if ptype not in VALID_PROVIDER_TYPES:
+            raise ConfigError(
+                f"[providers.{pname}].type must be one of {VALID_PROVIDER_TYPES}"
+            )
+        base_url = _require_non_empty_str(pcfg, "base_url", f"[providers.{pname}]")
+        allowed_raw = pcfg.get("allowed_users")
+        if (
+            not isinstance(allowed_raw, list)
+            or not allowed_raw
+            or not all(isinstance(u, str) and u.strip() for u in allowed_raw)
+        ):
+            raise ConfigError(
+                f"[providers.{pname}].allowed_users must be a non-empty list of usernames"
+            )
+        token_env = str(pcfg.get("token_env", "")).strip()
+        token_keychain = str(pcfg.get("token_keychain", "")).strip()
+        tea_login = str(pcfg.get("tea_login", "")).strip()
+        tea_bin = str(pcfg.get("tea_bin", "tea")).strip() or "tea"
+        if tea_login and ptype != "gitea":
+            raise ConfigError(
+                f"[providers.{pname}].tea_login is only supported for type = 'gitea'"
+            )
+        if not token_env and not token_keychain and not tea_login:
+            raise ConfigError(
+                f"[providers.{pname}] must specify at least one of token_env, token_keychain, or tea_login"
+            )
+        draft_title_prefix = str(pcfg.get("draft_title_prefix", "WIP: "))
+        providers[pname] = ProviderConfig(
+            name=pname,
+            type=ptype,
+            base_url=base_url.rstrip("/"),
+            allowed_users=tuple(u.strip() for u in allowed_raw),
+            token_env=token_env,
+            token_keychain=token_keychain,
+            tea_login=tea_login,
+            tea_bin=tea_bin,
+            draft_title_prefix=draft_title_prefix,
+        )
+
+    agents_raw = raw.get("agents")
+    if not isinstance(agents_raw, dict) or not agents_raw:
+        raise ConfigError("Missing or empty [agents] section")
+
+    agents: dict[str, AgentConfig] = {}
+    for aname, acfg in agents_raw.items():
+        if not isinstance(acfg, dict):
+            raise ConfigError(f"[agents.{aname}] must be a table")
+        bin_name = _require_non_empty_str(acfg, "bin", f"[agents.{aname}]")
+        default_model = _require_non_empty_str(acfg, "default_model", f"[agents.{aname}]")
+        aliases_raw = acfg.get("model_aliases", {})
+        if not isinstance(aliases_raw, dict):
+            raise ConfigError(f"[agents.{aname}.model_aliases] must be a table")
+        aliases: dict[str, str] = {}
+        for k, v in aliases_raw.items():
+            if not isinstance(k, str) or not isinstance(v, str) or not v.strip():
+                raise ConfigError(
+                    f"[agents.{aname}.model_aliases.{k}] must map to a non-empty string"
+                )
+            aliases[k.lower()] = v.strip()
+        max_budget = acfg.get("max_budget_usd")
+        if max_budget is not None and (
+            not isinstance(max_budget, (int, float)) or max_budget <= 0
+        ):
+            raise ConfigError(f"[agents.{aname}].max_budget_usd must be > 0")
+        extra_args_raw = acfg.get("extra_args", [])
+        if not isinstance(extra_args_raw, list) or not all(
+            isinstance(x, str) for x in extra_args_raw
+        ):
+            raise ConfigError(f"[agents.{aname}].extra_args must be a list of strings")
+        agents[aname.lower()] = AgentConfig(
+            name=aname.lower(),
+            bin=bin_name,
+            default_model=default_model,
+            model_aliases=aliases,
+            max_budget_usd=float(max_budget) if max_budget is not None else None,
+            extra_args=tuple(extra_args_raw),
+        )
+
+    if default_backend.lower() not in agents:
+        raise ConfigError(
+            f"[general].default_backend '{default_backend}' is not defined under [agents]"
+        )
+
+    repos_raw = raw.get("repos")
+    if not isinstance(repos_raw, list) or not repos_raw:
+        raise ConfigError("At least one [[repos]] entry is required")
+
+    repos: list[RepoConfig] = []
+    seen_repo_keys: set[str] = set()
+    for idx, rcfg in enumerate(repos_raw):
+        ctx = f"[[repos]]#{idx}"
+        if not isinstance(rcfg, dict):
+            raise ConfigError(f"{ctx} must be a table")
+        provider_name = _require_non_empty_str(rcfg, "provider", ctx)
+        if provider_name not in providers:
+            raise ConfigError(f"{ctx}.provider '{provider_name}' is not defined in [providers]")
+        slug = _require_non_empty_str(rcfg, "slug", ctx)
+        if "/" not in slug:
+            raise ConfigError(f"{ctx}.slug '{slug}' must be in 'owner/repo' format")
+        r_poll = rcfg.get("poll_interval_sec")
+        if r_poll is not None and (not isinstance(r_poll, int) or r_poll <= 0):
+            raise ConfigError(f"{ctx}.poll_interval_sec must be a positive integer")
+        r_backend = rcfg.get("default_backend")
+        if r_backend is not None:
+            if not isinstance(r_backend, str) or r_backend.lower() not in agents:
+                raise ConfigError(f"{ctx}.default_backend '{r_backend}' is not in [agents]")
+            r_backend = r_backend.lower()
+        protected_raw = rcfg.get("protected_branches", ["main", "master", "release/*"])
+        if not isinstance(protected_raw, list) or not all(
+            isinstance(b, str) and b.strip() for b in protected_raw
+        ):
+            raise ConfigError(f"{ctx}.protected_branches must be a list of strings")
+        allow_push_others = rcfg.get("allow_push_others_pr", False)
+        if not isinstance(allow_push_others, bool):
+            raise ConfigError(f"{ctx}.allow_push_others_pr must be a boolean")
+        pr_templates_raw = rcfg.get("pr_templates", [])
+        if not isinstance(pr_templates_raw, list) or not all(
+            isinstance(t, str) and t.strip() for t in pr_templates_raw
+        ):
+            raise ConfigError(f"{ctx}.pr_templates must be a list of strings")
+        formatter_cmd = str(rcfg.get("comment_formatter_cmd", "")).strip()
+        local_path_raw = rcfg.get("local_path")
+        local_path: Path | None = None
+        if local_path_raw is not None:
+            if not isinstance(local_path_raw, str):
+                raise ConfigError(f"{ctx}.local_path must be a string path")
+            if local_path_raw.strip():
+                local_path = Path(local_path_raw.strip()).expanduser()
+
+        repo_obj = RepoConfig(
+            provider=provider_name,
+            slug=slug,
+            poll_interval_sec=r_poll,
+            default_backend=r_backend,
+            protected_branches=tuple(b.strip() for b in protected_raw),
+            allow_push_others_pr=allow_push_others,
+            pr_templates=tuple(t.strip() for t in pr_templates_raw),
+            comment_formatter_cmd=formatter_cmd,
+            local_path=local_path,
+        )
+        if repo_obj.repo_key in seen_repo_keys:
+            raise ConfigError(f"Duplicate repository entry: {repo_obj.repo_key}")
+        seen_repo_keys.add(repo_obj.repo_key)
+        repos.append(repo_obj)
+
+    notifications = _parse_notifications(raw.get("notifications"))
+    weixin = _parse_weixin(raw.get("weixin"), general.work_root)
+
+    return AppConfig(
+        general=general,
+        providers=providers,
+        repos=tuple(repos),
+        agents=agents,
+        notifications=notifications,
+        weixin=weixin,
+    )
+
+
+def resolve_secret(*, env_var: str = "", keychain_service: str = "", label: str = "secret") -> str:
+    """Resolve a secret from environment variable or macOS Keychain."""
+    if env_var:
+        env_val = os.environ.get(env_var, "").strip()
+        if env_val:
+            return env_val
+
+    if keychain_service:
+        try:
+            proc = subprocess.run(
+                ["security", "find-generic-password", "-s", keychain_service, "-w"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except FileNotFoundError:
+            pass
+        except subprocess.SubprocessError as exc:
+            raise ConfigError(f"Failed to read keychain item '{keychain_service}': {exc}") from exc
+
+    sources = []
+    if env_var:
+        sources.append(f"env:${env_var}")
+    if keychain_service:
+        sources.append(f"keychain:{keychain_service}")
+    raise ConfigError(f"No secret found for {label} (checked {', '.join(sources)})")
+
+
+def resolve_token(provider_cfg: ProviderConfig) -> str:
+    """Resolve provider access token from env, macOS Keychain, or tea login, failing fast."""
+    if provider_cfg.token_env or provider_cfg.token_keychain:
+        try:
+            return resolve_secret(
+                env_var=provider_cfg.token_env,
+                keychain_service=provider_cfg.token_keychain,
+                label=f"provider '{provider_cfg.name}'",
+            )
+        except ConfigError:
+            if not provider_cfg.tea_login:
+                raise
+
+    if provider_cfg.tea_login:
+        try:
+            proc = subprocess.run(
+                [provider_cfg.tea_bin, "logins", "helper", "get"],
+                input=f"url={provider_cfg.base_url}\n\n",
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if line.startswith("password="):
+                        val = line.split("=", 1)[1].strip()
+                        if val:
+                            return val
+        except FileNotFoundError:
+            pass
+        except subprocess.SubprocessError as exc:
+            raise ConfigError(
+                f"Failed to read credentials from tea login '{provider_cfg.tea_login}': {exc}"
+            ) from exc
+
+    sources = []
+    if provider_cfg.token_env:
+        sources.append(f"env:${provider_cfg.token_env}")
+    if provider_cfg.token_keychain:
+        sources.append(f"keychain:{provider_cfg.token_keychain}")
+    if provider_cfg.tea_login:
+        sources.append(f"tea:{provider_cfg.tea_login}")
+    raise ConfigError(
+        f"No access token found for provider '{provider_cfg.name}' (checked {', '.join(sources)})"
+    )

@@ -1,0 +1,277 @@
+"""Tests for configuration loading and fail-fast validation."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from coding_bot.config import ConfigError, ProviderConfig, load_config, resolve_token
+
+
+class ConfigTests(unittest.TestCase):
+    def test_load_example_config_succeeds(self) -> None:
+        cfg_path = Path(__file__).resolve().parent.parent / "config.example.toml"
+        cfg = load_config(cfg_path)
+        self.assertEqual(cfg.general.default_backend, "agy")
+        self.assertIn("my_gitea", cfg.providers)
+        self.assertEqual(cfg.repos[0].slug, "your-org/your-repo")
+        self.assertEqual(cfg.agents["agy"].model_aliases["neno"], "gemini-4-neon")
+
+    def test_missing_provider_fails_fast(self) -> None:
+        toml_text = """
+[general]
+triggers = ["@coding-bot"]
+reply_marker = "<!-- coding-bot -->"
+default_backend = "agy"
+default_effort = "high"
+work_root = "~/.coding-bot"
+
+[providers.g]
+type = "gitea"
+base_url = "https://example.com"
+allowed_users = ["alice"]
+token_env = "TOK"
+
+[agents.agy]
+bin = "agy"
+default_model = "neon"
+
+[[repos]]
+provider = "nonexistent"
+slug = "org/repo"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cfg.toml"
+            p.write_text(toml_text, encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(p)
+
+    def test_empty_allowed_users_fails_fast(self) -> None:
+        toml_text = """
+[general]
+triggers = ["@coding-bot"]
+reply_marker = "<!-- coding-bot -->"
+default_backend = "agy"
+default_effort = "high"
+work_root = "~/.coding-bot"
+
+[providers.g]
+type = "gitea"
+base_url = "https://example.com"
+allowed_users = []
+token_env = "TOK"
+
+[agents.agy]
+bin = "agy"
+default_model = "neon"
+
+[[repos]]
+provider = "g"
+slug = "org/repo"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cfg.toml"
+            p.write_text(toml_text, encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(p)
+
+    def test_invalid_effort_fails_fast(self) -> None:
+        toml_text = """
+[general]
+triggers = ["@coding-bot"]
+reply_marker = "<!-- coding-bot -->"
+default_backend = "agy"
+default_effort = "ultra"
+work_root = "~/.coding-bot"
+
+[providers.g]
+type = "gitea"
+base_url = "https://example.com"
+allowed_users = ["alice"]
+token_env = "TOK"
+
+[agents.agy]
+bin = "agy"
+default_model = "neon"
+
+[[repos]]
+provider = "g"
+slug = "org/repo"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cfg.toml"
+            p.write_text(toml_text, encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(p)
+
+    def test_resolve_token_from_env(self) -> None:
+        pcfg = ProviderConfig(
+            name="g",
+            type="gitea",
+            base_url="https://example.com",
+            allowed_users=("alice",),
+            token_env="CODING_BOT_UNIT_TEST_TOKEN",
+        )
+        with mock.patch.dict(os.environ, {"CODING_BOT_UNIT_TEST_TOKEN": "secret-pat"}):
+            self.assertEqual(resolve_token(pcfg), "secret-pat")
+
+    def test_resolve_token_missing_fails_fast(self) -> None:
+        pcfg = ProviderConfig(
+            name="g",
+            type="gitea",
+            base_url="https://example.com",
+            allowed_users=("alice",),
+            token_env="CODING_BOT_MISSING_TOKEN_XYZ",
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ConfigError):
+                resolve_token(pcfg)
+
+    def test_tea_login_config_and_token_resolution(self) -> None:
+        toml_text = """
+[general]
+triggers = ["@coding-bot"]
+reply_marker = "<!-- coding-bot -->"
+default_backend = "agy"
+default_effort = "high"
+work_root = "~/.coding-bot"
+
+[providers.g]
+type = "gitea"
+base_url = "https://git.example.com/gitea"
+allowed_users = ["alice"]
+tea_login = "my-gitea"
+
+[agents.agy]
+bin = "agy"
+default_model = "neon"
+
+[[repos]]
+provider = "g"
+slug = "your-org/your-repo"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cfg.toml"
+            p.write_text(toml_text, encoding="utf-8")
+            cfg = load_config(p)
+            pcfg = cfg.providers["g"]
+            self.assertEqual(pcfg.tea_login, "my-gitea")
+            self.assertEqual(pcfg.tea_bin, "tea")
+
+        fake_proc = mock.Mock(returncode=0, stdout="username=alice\npassword=tea-tok-123\n", stderr="")
+        with mock.patch("subprocess.run", return_value=fake_proc) as run_mock:
+            self.assertEqual(resolve_token(pcfg), "tea-tok-123")
+            run_mock.assert_called_once()
+            args, kwargs = run_mock.call_args
+            self.assertEqual(args[0], ["tea", "logins", "helper", "get"])
+            self.assertIn("url=https://git.example.com/gitea", kwargs["input"])
+
+    def test_tea_login_rejected_for_github(self) -> None:
+        toml_text = """
+[general]
+triggers = ["@coding-bot"]
+reply_marker = "<!-- coding-bot -->"
+default_backend = "agy"
+default_effort = "high"
+work_root = "~/.coding-bot"
+
+[providers.gh]
+type = "github"
+base_url = "https://api.github.com"
+allowed_users = ["alice"]
+tea_login = "my-gitea"
+
+[agents.agy]
+bin = "agy"
+default_model = "neon"
+
+[[repos]]
+provider = "gh"
+slug = "org/repo"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cfg.toml"
+            p.write_text(toml_text, encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(p)
+
+    def test_repo_local_path_expands_user(self) -> None:
+        toml_text = """
+[general]
+triggers = ["@coding-bot"]
+reply_marker = "<!-- coding-bot -->"
+default_backend = "agy"
+default_effort = "high"
+work_root = "~/.coding-bot"
+
+[providers.g]
+type = "gitea"
+base_url = "https://example.com"
+allowed_users = ["alice"]
+token_env = "TOK"
+
+[agents.agy]
+bin = "agy"
+default_model = "neon"
+
+[[repos]]
+provider = "g"
+slug = "org/repo"
+local_path = "~/work/repo"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cfg.toml"
+            p.write_text(toml_text, encoding="utf-8")
+            cfg = load_config(p)
+            self.assertEqual(cfg.repos[0].local_path, Path("~/work/repo").expanduser())
+
+    def test_general_customization_and_gc_options(self) -> None:
+        toml_text = """
+[general]
+bot_name = "Coding Bot"
+triggers = ["@coding-bot", "@bot"]
+reply_marker = "<!-- coding-bot -->"
+branch_prefix = "custom-bot"
+default_backend = "agy"
+default_effort = "high"
+work_root = "~/.coding-bot"
+workspace_roots = ["~/work"]
+prompts_dir = "~/.coding-bot/prompts"
+skip_permissions_on_write = false
+gc_interval_sec = 300
+log_retention_days = 7
+session_cleanup = "compact"
+
+[providers.g]
+type = "gitea"
+base_url = "https://example.com"
+allowed_users = ["alice"]
+token_env = "TOK"
+
+[agents.agy]
+bin = "agy"
+default_model = "neon"
+
+[[repos]]
+provider = "g"
+slug = "org/repo"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cfg.toml"
+            p.write_text(toml_text, encoding="utf-8")
+            cfg = load_config(p)
+            self.assertEqual(cfg.general.bot_name, "Coding Bot")
+            self.assertEqual(cfg.general.branch_prefix, "custom-bot")
+            self.assertEqual(cfg.general.workspace_roots, (Path("~/work").expanduser(),))
+            self.assertEqual(cfg.general.prompts_dir, Path("~/.coding-bot/prompts").expanduser())
+            self.assertFalse(cfg.general.skip_permissions_on_write)
+            self.assertEqual(cfg.general.gc_interval_sec, 300)
+            self.assertEqual(cfg.general.log_retention_days, 7)
+            self.assertEqual(cfg.general.session_cleanup, "compact")
+
+
+if __name__ == "__main__":
+    unittest.main()
