@@ -92,6 +92,8 @@ class AgentResult:
     output_tokens: int = 0
     total_tokens: int = 0
     stalled: bool = False
+    error_category: str = ""
+    retry_after_sec: float | None = None
 
 
 @dataclass(frozen=True)

@@ -638,6 +638,120 @@ class DaemonTests(unittest.TestCase):
             finally:
                 daemon.stop()
 
+    def test_rate_limit_429_global_cooldown_auto_resume_and_non_retryable_fail_fast(self) -> None:
+        from coding_bot.daemon import BackendRateLimitGovernor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp) / "work"
+            cfg = make_test_config(work_root)
+            provider = FakeProvider()
+            provider.issues[201] = IssueOrPR(
+                number=201,
+                title="Test 429 retry",
+                body="desc",
+                state="open",
+                author="alice",
+                is_pr=False,
+                base_branch="main",
+            )
+            provider.issues[202] = IssueOrPR(
+                number=202,
+                title="Test auth fail-fast",
+                body="desc",
+                state="open",
+                author="alice",
+                is_pr=False,
+                base_branch="main",
+            )
+            git_mgr = FakeGitMgr(work_root)
+            attempts: list[dict] = []
+
+            class Flaky429Runner:
+                name = "agy"
+                supports_resume = True
+
+                def execute(self, *, job_id, worktree_path, prompt, resume_session_id="", **kwargs):
+                    attempts.append({"job_id": job_id, "resume": resume_session_id, "prompt": prompt})
+                    if "auth-fail" in prompt:
+                        return AgentResult(
+                            success=False,
+                            text="",
+                            structured_json=None,
+                            exit_code=1,
+                            elapsed_sec=0.05,
+                            raw_log_path=str(work_root / "auth.log"),
+                            error_message="CLI exited with code 1: 401 Unauthorized not logged in",
+                            error_category="auth",
+                        )
+                    # First attempt hits 429 after producing session_id; retry resumes cleanly
+                    if not resume_session_id:
+                        return AgentResult(
+                            success=False,
+                            text="",
+                            structured_json=None,
+                            exit_code=1,
+                            elapsed_sec=0.1,
+                            raw_log_path=str(work_root / "rl1.log"),
+                            error_message="HTTP 429 RESOURCE_EXHAUSTED",
+                            session_id="sess-429-1",
+                            input_tokens=40,
+                            output_tokens=10,
+                            total_tokens=50,
+                            error_category="rate_limit",
+                            retry_after_sec=0.05,
+                        )
+                    return AgentResult(
+                        success=True,
+                        text="Recovered after 429 cooldown!",
+                        structured_json=None,
+                        exit_code=0,
+                        elapsed_sec=0.2,
+                        raw_log_path=str(work_root / "rl2.log"),
+                        session_id=resume_session_id,
+                        input_tokens=60,
+                        output_tokens=20,
+                        total_tokens=80,
+                    )
+
+            gov = BackendRateLimitGovernor(
+                base_cooldown_sec=0.05,
+                max_cooldown_sec=0.2,
+                burst_dedupe_sec=0.5,
+            )
+            daemon = CodingBotDaemon(
+                cfg,
+                git_mgr=git_mgr,
+                provider_factory=lambda _c, _t: provider,
+                runner_factory=lambda name, _cfg, _wr: Flaky429Runner(),
+                token_resolver=lambda _c: "tok",
+                rate_limit_governor=gov,
+                transient_retry_base_sec=0.05,
+            )
+            try:
+                daemon.store.set_cursor("gitea:acme/demo-repo", "2026-12-03T00:00:00Z")
+                provider.recent_comments = [
+                    Comment("401", "alice", "@coding-bot ask normal question", "2026-12-03T00:05:00Z", "", 201),
+                    Comment("402", "alice", "@coding-bot ask auth-fail case", "2026-12-03T00:05:01Z", "", 202),
+                ]
+                self.assertEqual(daemon.poll_once(), 2)
+                daemon.drain_queues()
+
+                # Job 201 succeeded via automatic --resume after 429 cooldown with combined tokens (50 + 80 = 130)
+                t201 = [t for t in daemon.store.get_recent_tasks("gitea:acme/demo-repo", limit=10) if t.issue_number == 201][0]
+                self.assertEqual(t201.status, "succeeded")
+                self.assertEqual(t201.session_id, "sess-429-1")
+                self.assertEqual(t201.total_tokens, 130)
+                resumed = [a for a in attempts if a["resume"] == "sess-429-1"]
+                self.assertEqual(len(resumed), 1)
+
+                # Job 202 (auth error) failed fast in 1 attempt with zero retries
+                t202 = [t for t in daemon.store.get_recent_tasks("gitea:acme/demo-repo", limit=10) if t.issue_number == 202][0]
+                self.assertEqual(t202.status, "failed")
+                auth_attempts = [a for a in attempts if "auth-fail" in a["prompt"]]
+                self.assertEqual(len(auth_attempts), 1)
+            finally:
+                daemon.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

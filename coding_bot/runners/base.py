@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -15,6 +16,131 @@ from typing import Any, Callable
 
 from coding_bot.config import AgentConfig
 from coding_bot.models import AgentResult
+
+_RETRY_AFTER_MS_RE = re.compile(r"retry[_-]?after[_-]?ms[\"'\s:=]+(\d+)", re.IGNORECASE)
+_RETRY_AFTER_SEC_RE = re.compile(
+    r"(?:retry[-_\s]?after|try again in|retry in|wait|reset in)[\s:=]+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?|h|hr|hours?)?",
+    re.IGNORECASE,
+)
+_AUTH_MARKERS = (
+    "unauthorized",
+    "401",
+    "403 forbidden",
+    "invalid api key",
+    "invalid_api_key",
+    "authentication failed",
+    "not logged in",
+    "login required",
+    "account suspended",
+    "permission denied",
+)
+_INVALID_REQ_MARKERS = (
+    "invalid model",
+    "model not found",
+    "unknown model",
+    "conflicts with",
+    "unrecognized arguments",
+    "context length exceeded",
+    "prompt is too long",
+)
+_HARD_QUOTA_MARKERS = (
+    "insufficient_quota",
+    "credit balance",
+    "account_quota",
+    "out of credits",
+    "billing hard limit",
+    "weekly limit reached",
+    "weekly quota",
+    "daily quota exceeded",
+)
+_RATE_LIMIT_MARKERS = (
+    "429",
+    "rate limit",
+    "rate_limit",
+    "ratelimit",
+    "too many requests",
+    "resource_exhausted",
+    "resource exhausted",
+    "quota exceeded",
+    "overloaded",
+    "529",
+    "try again in",
+    "capacity exhausted",
+)
+_TRANSIENT_MARKERS = (
+    "500 internal",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "unexpected_eof",
+    "unexpected eof",
+    "eof occurred",
+    "connection reset",
+    "connection refused",
+    "tls handshake timeout",
+    "timed out",
+    "stream closed",
+    "broken pipe",
+    "econnreset",
+    "etimedout",
+    "network error",
+    "temporarily unavailable",
+)
+
+
+def parse_retry_after_sec(text: str) -> float | None:
+    """Extract a server-suggested wait duration in seconds from error text, if present."""
+    if not text:
+        return None
+    m_ms = _RETRY_AFTER_MS_RE.search(text)
+    if m_ms:
+        return max(1.0, int(m_ms.group(1)) / 1000.0)
+    m = _RETRY_AFTER_SEC_RE.search(text)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = (m.group(2) or "s").lower()
+    if unit.startswith("ms") or unit.startswith("milli"):
+        return max(1.0, val / 1000.0)
+    if unit.startswith("h"):
+        return val * 3600.0
+    if unit.startswith("m"):
+        return val * 60.0
+    return val
+
+
+def classify_cli_error(error_text: str) -> tuple[str, float | None]:
+    """Classify CLI/model error into a category and optional retry-after duration (seconds).
+
+    Categories:
+    - ``rate_limit``: retryable (triggers backend-wide cooldown)
+    - ``transient``: retryable (network/5xx/stream EOF)
+    - ``quota``: non-retryable long-window or billing quota exhaustion
+    - ``auth``: non-retryable authentication/permission failure
+    - ``invalid_request``: non-retryable bad flag/model/context length
+    - ``unknown``: non-retryable generic failure
+    """
+    low = (error_text or "").lower()
+    retry_after = parse_retry_after_sec(error_text)
+
+    if any(m in low for m in _AUTH_MARKERS):
+        return "auth", None
+    if any(m in low for m in _INVALID_REQ_MARKERS):
+        return "invalid_request", None
+    if any(m in low for m in _HARD_QUOTA_MARKERS):
+        return "quota", retry_after
+    if any(m in low for m in _RATE_LIMIT_MARKERS):
+        if retry_after is not None and retry_after > 300.0:
+            return "quota", retry_after
+        clamped = min(max(retry_after, 5.0), 180.0) if retry_after is not None else None
+        return "rate_limit", clamped
+    if any(m in low for m in _TRANSIENT_MARKERS):
+        clamped = min(max(retry_after, 2.0), 60.0) if retry_after is not None else None
+        return "transient", clamped
+    return "unknown", None
 
 
 def ensure_empty_mcp_config(work_root: Path) -> Path:
@@ -28,6 +154,8 @@ def ensure_empty_mcp_config(work_root: Path) -> Path:
 
 class AgentRunner(ABC):
     """Abstract base class for invoking headless coding-agent CLIs."""
+
+    supports_resume: bool = False
 
     def __init__(self, cfg: AgentConfig, work_root: Path) -> None:
         self.cfg = cfg
@@ -62,6 +190,10 @@ class AgentRunner(ABC):
     def parse_stream_event(self, line: str) -> dict[str, Any] | None:
         """Optionally parse one streamed stdout line into live progress fields."""
         return None
+
+    def check_result_error(self, stdout: str, stderr: str) -> str:
+        """Optional hook to detect structured failure even when CLI exits with code 0."""
+        return ""
 
     def extract_session_id(
         self,
@@ -319,6 +451,7 @@ class AgentRunner(ABC):
                 input_tokens=in_tok,
                 output_tokens=out_tok,
                 total_tokens=tot_tok,
+                error_category="cancelled",
             )
 
         if stalled:
@@ -341,6 +474,7 @@ class AgentRunner(ABC):
                 output_tokens=out_tok,
                 total_tokens=tot_tok,
                 stalled=True,
+                error_category="stalled",
             )
 
         if timed_out:
@@ -359,11 +493,13 @@ class AgentRunner(ABC):
                 input_tokens=in_tok,
                 output_tokens=out_tok,
                 total_tokens=tot_tok,
+                error_category="timeout",
             )
 
         parsed_text = self.parse_output(stdout, stderr, output_file)
         if exit_code != 0:
             err_tail = (stderr or parsed_text or stdout).strip()[-800:]
+            err_cat, retry_after = classify_cli_error(f"{stderr}\n{parsed_text}")
             return AgentResult(
                 success=False,
                 text=parsed_text,
@@ -379,6 +515,30 @@ class AgentRunner(ABC):
                 input_tokens=in_tok,
                 output_tokens=out_tok,
                 total_tokens=tot_tok,
+                error_category=err_cat,
+                retry_after_sec=retry_after,
+            )
+
+        structured_err = self.check_result_error(stdout, stderr)
+        if structured_err:
+            err_cat, retry_after = classify_cli_error(f"{structured_err}\n{stderr}")
+            return AgentResult(
+                success=False,
+                text=parsed_text,
+                structured_json=None,
+                exit_code=exit_code,
+                elapsed_sec=elapsed,
+                raw_log_path=str(log_path),
+                error_message=structured_err[:800],
+                backend=self.cfg.name,
+                model_id=model_id,
+                effort=effort,
+                session_id=session_id,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                total_tokens=tot_tok,
+                error_category=err_cat,
+                retry_after_sec=retry_after,
             )
 
         return AgentResult(

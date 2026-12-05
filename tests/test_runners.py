@@ -277,6 +277,52 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(res.session_id, "conv-stall-1")
         self.assertTrue(len(progress_events) >= 1)
 
+    def test_error_classification_and_zero_exit_result_status_failure(self) -> None:
+        from coding_bot.runners.base import classify_cli_error
+
+        self.assertEqual(classify_cli_error("HTTP 429 RESOURCE_EXHAUSTED Retry-After: 45"), ("rate_limit", 45.0))
+        self.assertEqual(classify_cli_error("429 too many requests, try again in 4 hours"), ("quota", 14400.0))
+        self.assertEqual(classify_cli_error("insufficient_quota: billing limit"), ("quota", None))
+        self.assertEqual(classify_cli_error("401 Unauthorized: not logged in"), ("auth", None))
+        self.assertEqual(classify_cli_error("503 Service Unavailable (UNEXPECTED_EOF)"), ("transient", None))
+        self.assertEqual(classify_cli_error("Invalid model: foo-bar"), ("invalid_request", None))
+
+        # AgyRunner catches exit_code == 0 when result.status != SUCCESS
+        class ErrorStatusAgy(AgyRunner):
+            def build_command(self, **kwargs):
+                payload = (
+                    '{"event":"init","conversation_id":"conv-rl-1"}\n'
+                    '{"event":"result","result":{"conversation_id":"conv-rl-1","status":"RATE_LIMITED","error":"429 RESOURCE_EXHAUSTED retry-after: 25"}}'
+                )
+                return [sys.executable, "-c", f"print({payload!r})"], None
+
+        err_runner = ErrorStatusAgy(
+            AgentConfig(name="agy", bin=sys.executable, default_model="m"),
+            self.work_root,
+        )
+        res = err_runner.execute(
+            job_id="rl-zero-exit",
+            worktree_path=self.wt,
+            prompt="p",
+            mode="ask",
+            model_id="m",
+            effort="low",
+            timeout_sec=10,
+        )
+        self.assertFalse(res.success)
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual(res.error_category, "rate_limit")
+        self.assertEqual(res.retry_after_sec, 25.0)
+        self.assertEqual(res.session_id, "conv-rl-1")
+
+        # ClaudeRunner catches exit_code == 0 when is_error == True
+        c_runner = ClaudeRunner(
+            AgentConfig(name="claude", bin="claude", default_model="sonnet"),
+            self.work_root,
+        )
+        self.assertIn("is_error=true", c_runner.check_result_error('{"is_error": true, "result": "401 unauthorized"}', ""))
+        self.assertEqual(c_runner.check_result_error('{"is_error": false, "result": "ok"}', ""), "")
+
 
 if __name__ == "__main__":
     unittest.main()

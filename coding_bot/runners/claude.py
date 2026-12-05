@@ -12,6 +12,8 @@ from coding_bot.runners.base import AgentRunner, ensure_empty_mcp_config
 class ClaudeRunner(AgentRunner):
     """Drives `claude -p --output-format json` with session tracking, resume, and permission modes."""
 
+    supports_resume: bool = True
+
     def build_command(
         self,
         *,
@@ -121,3 +123,16 @@ class ClaudeRunner(AgentRunner):
         except json.JSONDecodeError:
             pass
         return raw
+
+    def check_result_error(self, stdout: str, stderr: str) -> str:
+        raw = stdout.strip()
+        if not raw:
+            return ""
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return ""
+        if isinstance(data, dict) and data.get("is_error") is True:
+            detail = str(data.get("result") or data.get("error") or "unknown error").strip()
+            return f"claude is_error=true: {detail[:500]}"
+        return ""

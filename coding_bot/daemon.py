@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import subprocess
 import threading
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -24,7 +25,7 @@ from coding_bot.formatter import (
 )
 from coding_bot.gc import LifecycleCleaner
 from coding_bot.git_ops import GitWorkspaceManager, is_protected_branch
-from coding_bot.models import Comment, IssueOrPR, ParsedCommand, RepoContext, TaskRecord
+from coding_bot.models import AgentResult, Comment, IssueOrPR, ParsedCommand, RepoContext, TaskRecord
 from coding_bot.notifier import (
     CompositeNotifier,
     Notifier,
@@ -49,7 +50,7 @@ from coding_bot.quota import (
 )
 from coding_bot.repo_context import load_repo_context
 from coding_bot.runners import create_runner
-from coding_bot.runners.base import AgentRunner
+from coding_bot.runners.base import AgentRunner, classify_cli_error
 from coding_bot.store import StateStore, utc_now_iso
 from coding_bot.weixin import (
     WeixinBridge,
@@ -77,6 +78,112 @@ def _parse_iso(ts: str) -> datetime | None:
         return dt.astimezone(timezone.utc)
     except ValueError:
         return None
+
+
+@dataclass
+class _BackendCooldownState:
+    paused_until: float = 0.0
+    consecutive_429: int = 0
+    last_429_at: float = 0.0
+    probe_needed: bool = False
+    probe_in_flight: bool = False
+
+
+class BackendRateLimitGovernor:
+    """Process-wide per-backend 429 cooldown with single-probe recovery.
+
+    Prevents concurrent jobs from hammering an already rate-limited account and
+    deduplicates simultaneous 429 bursts within a short window.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_cooldown_sec: float = 30.0,
+        max_cooldown_sec: float = 120.0,
+        burst_dedupe_sec: float = 5.0,
+    ) -> None:
+        self.base_cooldown_sec = base_cooldown_sec
+        self.max_cooldown_sec = max_cooldown_sec
+        self.burst_dedupe_sec = burst_dedupe_sec
+        self._cond = threading.Condition()
+        self._states: dict[str, _BackendCooldownState] = {}
+
+    def _get(self, backend: str) -> _BackendCooldownState:
+        st = self._states.get(backend)
+        if st is None:
+            st = _BackendCooldownState()
+            self._states[backend] = st
+        return st
+
+    def wait_for_admission(
+        self,
+        backend: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> tuple[bool, bool]:
+        """Wait until cooldown expires and (if probing) acquire the single probe slot.
+
+        Returns ``(admitted, is_probe)``; ``admitted`` is False only if cancelled/stopped.
+        """
+        with self._cond:
+            while True:
+                if (cancel_event is not None and cancel_event.is_set()) or (
+                    stop_event is not None and stop_event.is_set()
+                ):
+                    return False, False
+                st = self._get(backend)
+                now = time.monotonic()
+                if now < st.paused_until:
+                    wait_s = min(st.paused_until - now, 0.5)
+                    self._cond.wait(timeout=wait_s)
+                    continue
+                if st.probe_needed:
+                    if st.probe_in_flight:
+                        self._cond.wait(timeout=0.5)
+                        continue
+                    st.probe_in_flight = True
+                    return True, True
+                return True, False
+
+    def on_success(self, backend: str) -> None:
+        with self._cond:
+            st = self._get(backend)
+            st.consecutive_429 = 0
+            st.paused_until = 0.0
+            st.probe_needed = False
+            st.probe_in_flight = False
+            self._cond.notify_all()
+
+    def on_rate_limit(self, backend: str, retry_after_sec: float | None = None) -> float:
+        """Record a 429/rate-limit hit and return the computed cooldown duration (seconds)."""
+        with self._cond:
+            st = self._get(backend)
+            now = time.monotonic()
+            if (now - st.last_429_at) >= self.burst_dedupe_sec or st.consecutive_429 == 0:
+                st.consecutive_429 += 1
+            st.last_429_at = now
+            exp_wait = min(
+                self.base_cooldown_sec * (2 ** max(0, st.consecutive_429 - 1)),
+                self.max_cooldown_sec,
+            )
+            jitter = exp_wait * random.uniform(-0.15, 0.15)
+            cooldown = max(retry_after_sec or 0.0, max(1.0, exp_wait + jitter))
+            if self.base_cooldown_sec < 1.0:
+                cooldown = max(retry_after_sec or 0.0, exp_wait)
+            st.paused_until = max(st.paused_until, now + cooldown)
+            st.probe_needed = True
+            st.probe_in_flight = False
+            self._cond.notify_all()
+            return cooldown
+
+    def release_probe(self, backend: str) -> None:
+        with self._cond:
+            st = self._get(backend)
+            if st.probe_in_flight:
+                st.probe_in_flight = False
+                self._cond.notify_all()
 
 
 @dataclass
@@ -109,6 +216,8 @@ class CodingBotDaemon:
         notifier: Notifier | None = None,
         quota_fetcher: Callable[[str], QuotaReport] | None = None,
         start_workers: bool = True,
+        rate_limit_governor: BackendRateLimitGovernor | None = None,
+        transient_retry_base_sec: float = 10.0,
     ) -> None:
         self.config = config
         self.config.general.work_root.mkdir(parents=True, exist_ok=True)
@@ -133,6 +242,8 @@ class CodingBotDaemon:
         self._last_gc: float = 0.0
         self._last_quota_check: float = 0.0
         self._warned_quota_keys: set[tuple[str, str]] = set()
+        self.rate_governor = rate_limit_governor or BackendRateLimitGovernor()
+        self._transient_retry_base_sec = transient_retry_base_sec
 
         # Dual concurrency ceilings + per-issue serialization + brief per-repo git metadata lock.
         max_jobs = max(1, self.config.general.max_concurrent_jobs)
@@ -607,9 +718,201 @@ class CodingBotDaemon:
                     return rcfg
         return None
 
-    def _run_agent_with_slot(self, runner: AgentRunner, **kwargs: Any):
-        with self._global_sem:
-            return runner.execute(**kwargs)
+    def _wait_interruptible(
+        self,
+        delay_sec: float,
+        cancel_event: threading.Event | None = None,
+    ) -> bool:
+        """Sleep up to `delay_sec`, returning False immediately if cancelled or stopped."""
+        deadline = time.monotonic() + max(0.0, delay_sec)
+        while True:
+            if (cancel_event is not None and cancel_event.is_set()) or self._stop_event.is_set():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            time.sleep(min(remaining, 0.2))
+
+    def _run_agent_with_slot(self, runner: AgentRunner, **kwargs: Any) -> AgentResult:
+        """Execute `runner.execute` with backend 429 cooldown and automatic `--resume` retries."""
+        backend_name = str(
+            getattr(getattr(runner, "cfg", None), "name", "")
+            or getattr(runner, "name", "")
+            or "default"
+        ).lower()
+        supports_resume = bool(getattr(runner, "supports_resume", False))
+        cancel_event: threading.Event | None = kwargs.get("cancel_event")
+        on_progress = kwargs.get("on_progress")
+        job_id = str(kwargs.get("job_id") or "")
+        orig_prompt = str(kwargs.get("prompt") or "")
+        current_resume_sid = str(kwargs.get("resume_session_id") or "")
+
+        max_rate_limit_retries = 3
+        max_transient_retries = 2
+        rate_limit_attempts = 0
+        transient_attempts = 0
+        total_in = 0
+        total_out = 0
+        total_tok = 0
+        total_elapsed = 0.0
+        attempt = 0
+
+        while True:
+            admitted, is_probe = self.rate_governor.wait_for_admission(
+                backend_name,
+                cancel_event=cancel_event,
+                stop_event=self._stop_event,
+            )
+            if not admitted:
+                return AgentResult(
+                    success=False,
+                    text="",
+                    structured_json=None,
+                    exit_code=-1,
+                    elapsed_sec=total_elapsed,
+                    raw_log_path=str(self.config.general.work_root / "logs" / f"{job_id}.log"),
+                    error_message="Task was cancelled while waiting for rate-limit cooldown.",
+                    backend=backend_name,
+                    model_id=str(kwargs.get("model_id") or ""),
+                    effort=str(kwargs.get("effort") or ""),
+                    session_id=current_resume_sid,
+                    input_tokens=total_in,
+                    output_tokens=total_out,
+                    total_tokens=total_tok,
+                    error_category="cancelled",
+                )
+
+            call_kwargs = dict(kwargs)
+            if attempt > 0:
+                call_kwargs["job_id"] = f"{job_id}-r{attempt}"
+                if current_resume_sid and supports_resume:
+                    call_kwargs["resume_session_id"] = current_resume_sid
+                    call_kwargs["prompt"] = (
+                        "The previous turn was interrupted by a transient model/rate-limit error. "
+                        "Continue seamlessly from where you left off and finish the task."
+                    )
+                else:
+                    call_kwargs["prompt"] = orig_prompt
+
+            res: AgentResult | None = None
+            try:
+                with self._global_sem:
+                    res = runner.execute(**call_kwargs)
+            finally:
+                if is_probe and (res is None or not res.success):
+                    self.rate_governor.release_probe(backend_name)
+
+            total_in += res.input_tokens
+            total_out += res.output_tokens
+            total_tok += res.total_tokens
+            total_elapsed += res.elapsed_sec
+            if res.session_id:
+                current_resume_sid = res.session_id
+
+            if res.success:
+                self.rate_governor.on_success(backend_name)
+                if attempt == 0:
+                    return res
+                return replace(
+                    res,
+                    session_id=current_resume_sid or res.session_id,
+                    elapsed_sec=total_elapsed,
+                    input_tokens=total_in,
+                    output_tokens=total_out,
+                    total_tokens=total_tok,
+                )
+
+            err_cat = res.error_category
+            retry_after = res.retry_after_sec
+            if not err_cat and res.error_message:
+                err_cat, retry_after = classify_cli_error(res.error_message)
+
+            if err_cat == "rate_limit" and rate_limit_attempts < max_rate_limit_retries:
+                rate_limit_attempts += 1
+                attempt += 1
+                cooldown = self.rate_governor.on_rate_limit(backend_name, retry_after)
+                logger.warning(
+                    "Job %s hit rate limit on %s (attempt %d/%d); global cooldown %.1fs%s",
+                    job_id,
+                    backend_name,
+                    rate_limit_attempts,
+                    max_rate_limit_retries,
+                    cooldown,
+                    f" (will --resume {current_resume_sid[:12]})"
+                    if current_resume_sid and supports_resume
+                    else "",
+                )
+                if on_progress is not None:
+                    try:
+                        on_progress(
+                            {
+                                "elapsed_sec": total_elapsed,
+                                "session_id": current_resume_sid,
+                                "last_event": (
+                                    f"429 rate-limited, cooling down {cooldown:.0f}s "
+                                    f"(auto-retry {rate_limit_attempts}/{max_rate_limit_retries})"
+                                ),
+                                "total_tokens": total_tok,
+                            }
+                        )
+                    except Exception:
+                        pass
+                continue
+
+            if err_cat == "transient" and transient_attempts < max_transient_retries:
+                transient_attempts += 1
+                attempt += 1
+                delay = retry_after or (self._transient_retry_base_sec * transient_attempts)
+                logger.warning(
+                    "Job %s hit transient error on %s (attempt %d/%d); retrying in %.1fs: %s",
+                    job_id,
+                    backend_name,
+                    transient_attempts,
+                    max_transient_retries,
+                    delay,
+                    res.error_message[:160],
+                )
+                if on_progress is not None:
+                    try:
+                        on_progress(
+                            {
+                                "elapsed_sec": total_elapsed,
+                                "session_id": current_resume_sid,
+                                "last_event": (
+                                    f"transient error, retrying in {delay:.0f}s "
+                                    f"({transient_attempts}/{max_transient_retries})"
+                                ),
+                                "total_tokens": total_tok,
+                            }
+                        )
+                    except Exception:
+                        pass
+                if not self._wait_interruptible(delay, cancel_event):
+                    return replace(
+                        res,
+                        error_message="Task was cancelled during retry backoff.",
+                        error_category="cancelled",
+                        session_id=current_resume_sid or res.session_id,
+                        elapsed_sec=total_elapsed,
+                        input_tokens=total_in,
+                        output_tokens=total_out,
+                        total_tokens=total_tok,
+                    )
+                continue
+
+            if err_cat == "rate_limit":
+                self.rate_governor.on_rate_limit(backend_name, retry_after)
+
+            return replace(
+                res,
+                session_id=current_resume_sid or res.session_id,
+                elapsed_sec=total_elapsed,
+                input_tokens=total_in,
+                output_tokens=total_out,
+                total_tokens=total_tok,
+                error_category=err_cat or res.error_category,
+                retry_after_sec=retry_after,
+            )
 
     def _execute_job(self, job: _QueuedJob) -> None:
         repo_key = job.repo_cfg.repo_key
@@ -928,7 +1231,11 @@ class CodingBotDaemon:
             )
 
         except Exception as exc:
-            logger.exception("Job %s failed: %s", job.job_id, exc)
+            was_cancelled = job.cancel_event.is_set()
+            if was_cancelled:
+                logger.info("Job %s cancelled: %s", job.job_id, exc)
+            else:
+                logger.exception("Job %s failed: %s", job.job_id, exc)
             # Preserve uncommitted write-mode work as `.patch` file(s) before cleanup.
             saved_patches: list[str] = []
             if is_write_mode and worktree_path is not None and worktree_path.is_dir():
@@ -955,9 +1262,10 @@ class CodingBotDaemon:
             saved_patch_path = ", ".join(saved_patches)
 
             joined_sessions = ",".join(s for s in accumulated_sessions if s)
+            err_status = "cancelled" if was_cancelled else "failed"
             self.store.update_task(
                 job.job_id,
-                status="failed",
+                status=err_status,
                 error=str(exc),
                 session_id=joined_sessions or None,
                 input_tokens=accumulated_tokens["input"],
@@ -965,7 +1273,11 @@ class CodingBotDaemon:
                 total_tokens=accumulated_tokens["total"],
                 patch_path=saved_patch_path or None,
             )
-            err_lines = [f"错误详情：\n```\n{exc}\n```"]
+            err_lines = (
+                ["该任务已被取消。"]
+                if was_cancelled
+                else [f"错误详情：\n```\n{exc}\n```"]
+            )
             if saved_patch_path:
                 err_lines.append(
                     f"\n💾 **未推送改动已自动备份**：`{saved_patch_path}`（可用 `git apply` 恢复，无需重跑）。"
@@ -976,7 +1288,11 @@ class CodingBotDaemon:
                 )
             err_body = render_standard_comment(
                 marker=marker,
-                title=f"❌ {bot_name} 执行失败 (`{effective_mode}`)",
+                title=(
+                    f"🛑 {bot_name} 任务已取消 (`{effective_mode}`)"
+                    if was_cancelled
+                    else f"❌ {bot_name} 执行失败 (`{effective_mode}`)"
+                ),
                 body="\n".join(err_lines),
                 meta={
                     "backend": job.cmd.backend,
@@ -1006,14 +1322,14 @@ class CodingBotDaemon:
                 model_id=job.cmd.model_id,
                 elapsed_sec=time.monotonic() - started,
                 step_count=last_snap.step_count,
-                last_event="failed",
+                last_event=err_status,
                 total_tokens=accumulated_tokens["total"] or last_snap.total_tokens,
                 html_url=issue_html_url,
             )
             self.notifier.on_job_finished(
                 fail_snap,
-                status="failed",
-                error=str(exc),
+                status=err_status,
+                error="" if was_cancelled else str(exc),
                 patch_path=saved_patch_path,
             )
         finally:

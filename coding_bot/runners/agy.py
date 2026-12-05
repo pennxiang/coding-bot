@@ -47,6 +47,8 @@ def _iter_json_objects(raw: str) -> list[dict[str, Any]]:
 class AgyRunner(AgentRunner):
     """Drives `agy --print=<prompt>` with stream-json progress, sandbox/yolo, and --resume."""
 
+    supports_resume: bool = True
+
     def build_command(
         self,
         *,
@@ -223,3 +225,21 @@ class AgyRunner(AgentRunner):
         if deltas:
             return "".join(deltas).strip()
         return raw
+
+    def check_result_error(self, stdout: str, stderr: str) -> str:
+        objs = _iter_json_objects(stdout)
+        for obj in reversed(objs):
+            if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+                res = obj["result"]
+                status = str(res.get("status") or "").strip()
+                err = str(res.get("error") or res.get("error_message") or "").strip()
+                if status and status.upper() not in ("SUCCESS", "OK", "DONE", "COMPLETED"):
+                    detail = err or str(res.get("response") or "")[:400]
+                    return f"agy result status={status}: {detail}".strip(": ")
+                if err:
+                    return f"agy result error: {err}"
+                return ""
+            if obj.get("event") == "error":
+                err = str(obj.get("error") or obj.get("message") or obj)
+                return f"agy stream error: {err[:400]}"
+        return ""
