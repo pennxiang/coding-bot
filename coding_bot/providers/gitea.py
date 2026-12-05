@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from coding_bot.config import ProviderConfig
-from coding_bot.models import Comment, IssueOrPR
+from coding_bot.models import CheckStatus, Comment, IssueOrPR, RemoteItemStatus, ReviewSummary
 from coding_bot.providers.base import ForgeProvider, ProviderError
 
 _ISSUE_NUM_RE = re.compile(r"/(?:issues|pulls)/(\d+)$")
@@ -378,3 +378,94 @@ class GiteaProvider(ForgeProvider):
 
     def repo_clone_url(self, repo_slug: str) -> str:
         return f"{self.base_url}/{repo_slug}.git"
+
+    def get_remote_item_status(self, repo_slug: str, number: int) -> RemoteItemStatus:
+        owner, repo = repo_slug.split("/", 1)
+        try:
+            pr = self._request("GET", f"/repos/{owner}/{repo}/pulls/{number}")
+            if isinstance(pr, dict):
+                head = pr.get("head") or {}
+                head_sha = str(head.get("sha") or "")
+                head_branch = str(head.get("ref") or "")
+                merged = bool(pr.get("merged")) or bool(pr.get("merged_at"))
+                raw_state = str(pr.get("state") or "open").lower()
+                state = "merged" if merged else raw_state
+                title = str(pr.get("title") or "")
+                draft = bool(pr.get("draft")) or title.lower().startswith(("wip:", "draft:"))
+                mergeable = pr.get("mergeable") if isinstance(pr.get("mergeable"), bool) else None
+
+                checks: list[CheckStatus] = []
+                if state == "open" and head_sha:
+                    try:
+                        combined = self._request(
+                            "GET", f"/repos/{owner}/{repo}/commits/{head_sha}/status"
+                        )
+                        raw_statuses = (
+                            combined.get("statuses") if isinstance(combined, dict) else None
+                        ) or []
+                        seen_ctx: dict[str, CheckStatus] = {}
+                        for st in raw_statuses:
+                            if not isinstance(st, dict):
+                                continue
+                            ctx = str(st.get("context") or st.get("name") or "").strip()
+                            if not ctx:
+                                continue
+                            if ctx not in seen_ctx:
+                                seen_ctx[ctx] = CheckStatus(
+                                    context=ctx,
+                                    state=str(st.get("status") or st.get("state") or "pending").lower(),
+                                    description=str(st.get("description") or "").strip(),
+                                    target_url=str(st.get("target_url") or "").strip(),
+                                )
+                        checks = list(seen_ctx.values())
+                    except ProviderError:
+                        pass
+
+                reviews: list[ReviewSummary] = []
+                if state == "open":
+                    try:
+                        raw_reviews = self._request(
+                            "GET", f"/repos/{owner}/{repo}/pulls/{number}/reviews"
+                        )
+                        by_user: dict[str, str] = {}
+                        for rv in raw_reviews or []:
+                            if not isinstance(rv, dict) or rv.get("dismissed"):
+                                continue
+                            r_state = str(rv.get("state") or "").upper()
+                            if r_state not in ("APPROVED", "REQUEST_CHANGES"):
+                                continue
+                            user = rv.get("user") or {}
+                            uname = str(user.get("login") or user.get("username") or "").strip()
+                            if uname:
+                                by_user[uname] = r_state
+                        reviews = [ReviewSummary(reviewer=u, state=s) for u, s in by_user.items()]
+                    except ProviderError:
+                        pass
+
+                return RemoteItemStatus(
+                    repo_slug=repo_slug,
+                    number=int(pr.get("number", number)),
+                    is_pr=True,
+                    state=state,
+                    title=title,
+                    html_url=str(pr.get("html_url") or ""),
+                    head_sha=head_sha,
+                    head_branch=head_branch,
+                    mergeable=mergeable,
+                    draft=draft,
+                    checks=tuple(checks),
+                    reviews=tuple(reviews),
+                )
+        except ProviderError as exc:
+            if exc.status_code != 404:
+                raise
+
+        issue = self._request("GET", f"/repos/{owner}/{repo}/issues/{number}") or {}
+        return RemoteItemStatus(
+            repo_slug=repo_slug,
+            number=int(issue.get("number", number)),
+            is_pr=False,
+            state=str(issue.get("state") or "open").lower(),
+            title=str(issue.get("title") or ""),
+            html_url=str(issue.get("html_url") or ""),
+        )

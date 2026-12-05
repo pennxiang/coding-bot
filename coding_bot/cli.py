@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import logging
 import os
 import shutil
@@ -11,8 +12,10 @@ import signal
 import sys
 from pathlib import Path
 
-from coding_bot.config import ConfigError, load_config, resolve_token
+from coding_bot.board import BoardService, format_board_text, snapshot_to_dict
+from coding_bot.config import AppConfig, ConfigError, load_config, resolve_token
 from coding_bot.daemon import CodingBotDaemon
+from coding_bot.dashboard import DashboardServer
 from coding_bot.models import Comment
 from coding_bot.notifier import NullNotifier, ProgressSnapshot, create_notifier
 from coding_bot.parser import CommandParseError, parse_comment
@@ -71,6 +74,13 @@ def _cmd_check_config(args: argparse.Namespace) -> int:
     if cfg.weixin is not None:
         wx_state = "enabled" if cfg.weixin.enabled else "disabled"
         print(f"WeChat ClawBot: {wx_state} (credentials={cfg.weixin.credentials_path})")
+    if cfg.dashboard is not None:
+        dash_state = "enabled" if cfg.dashboard.enabled else "disabled"
+        print(
+            f"Dashboard: {dash_state} "
+            f"(http://{cfg.dashboard.host}:{cfg.dashboard.port}, "
+            f"cache_ttl={cfg.dashboard.cache_ttl_sec}s)"
+        )
     if cfg.general.workspace_roots:
         roots_str = [str(p) for p in cfg.general.workspace_roots]
         print(f"Workspace roots: {roots_str}")
@@ -219,6 +229,84 @@ def _cmd_gc(args: argparse.Namespace) -> int:
         )
     finally:
         daemon.stop()
+    return 0
+
+
+def _build_providers_best_effort(cfg: AppConfig) -> dict[str, object]:
+    providers: dict[str, object] = {}
+    for pname, pcfg in cfg.providers.items():
+        try:
+            tok = resolve_token(pcfg)
+            providers[pname] = create_provider(pcfg, tok)
+        except Exception as exc:
+            logging.getLogger("coding_bot.cli").warning(
+                "Skipping live status for provider '%s': %s", pname, exc
+            )
+    return providers
+
+
+def _cmd_board(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    store = StateStore(cfg.general.work_root / "state.db")
+    try:
+        providers = {} if args.no_remote else _build_providers_best_effort(cfg)
+        board = BoardService(
+            config=cfg,
+            store=store,
+            providers=providers,  # type: ignore[arg-type]
+            cache_ttl_sec=0.0,
+        )
+        snap = board.get_snapshot(
+            days=max(0, args.days),
+            force_refresh=True,
+            fetch_remote=not args.no_remote,
+        )
+        if args.json:
+            print(json.dumps(snapshot_to_dict(snap), ensure_ascii=False, indent=2))
+        else:
+            print(format_board_text(snap, max_per_bucket=args.limit))
+    finally:
+        store.close()
+    return 0
+
+
+def _cmd_dashboard(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    store = StateStore(cfg.general.work_root / "state.db")
+    providers = _build_providers_best_effort(cfg)
+    ttl = float(cfg.dashboard.cache_ttl_sec) if cfg.dashboard is not None else 30.0
+    host = args.host or (cfg.dashboard.host if cfg.dashboard is not None else "127.0.0.1")
+    port = (
+        args.port
+        if args.port is not None
+        else (cfg.dashboard.port if cfg.dashboard is not None else 8765)
+    )
+    board = BoardService(
+        config=cfg,
+        store=store,
+        providers=providers,  # type: ignore[arg-type]
+        cache_ttl_sec=ttl,
+    )
+    server = DashboardServer(
+        board_service=board,
+        logs_dir=cfg.general.work_root / "logs",
+        host=host,
+        port=port,
+    )
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        logging.getLogger("coding_bot.cli").info(
+            "Received signal %d, stopping dashboard...", signum
+        )
+        server.stop()
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+    print(f"coding-bot Web Dashboard listening on http://{host}:{port}")
+    try:
+        server.serve_forever()
+    finally:
+        store.close()
     return 0
 
 
@@ -650,6 +738,20 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name)
         p.add_argument("--config", default=str(Path("config.toml")), help="Path to config.toml")
 
+    p_board = sub.add_parser("board", help="Show live task board (Issue/PR state & CI blockers)")
+    p_board.add_argument("--config", default=str(Path("config.toml")), help="Path to config.toml")
+    p_board.add_argument("--days", type=int, default=14, help="Lookback window in days (0 = all)")
+    p_board.add_argument("--limit", type=int, default=30, help="Max items to print in text mode")
+    p_board.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_board.add_argument(
+        "--no-remote", action="store_true", help="Skip live Gitea/GitHub API status queries"
+    )
+
+    p_dash = sub.add_parser("dashboard", help="Run standalone local HTTP Web task board")
+    p_dash.add_argument("--config", default=str(Path("config.toml")), help="Path to config.toml")
+    p_dash.add_argument("--host", default="", help="Bind host (overrides [dashboard].host)")
+    p_dash.add_argument("--port", type=int, default=None, help="Bind port (overrides [dashboard].port)")
+
     p_parse = sub.add_parser("parse", help="Test parsing a comment locally")
     p_parse.add_argument("--config", default="config.toml", help="Path to config.toml")
     p_parse.add_argument("--repo", required=True, help="Repo slug or provider:slug")
@@ -687,6 +789,10 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_gc(args)
         if args.command == "usage":
             return _cmd_usage(args)
+        if args.command == "board":
+            return _cmd_board(args)
+        if args.command == "dashboard":
+            return _cmd_dashboard(args)
         if args.command == "test-notify":
             return _cmd_test_notify(args)
         if args.command == "weixin-login":

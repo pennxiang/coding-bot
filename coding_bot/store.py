@@ -67,7 +67,12 @@ class StateStore:
                     input_tokens INTEGER DEFAULT 0,
                     output_tokens INTEGER DEFAULT 0,
                     total_tokens INTEGER DEFAULT 0,
-                    patch_path TEXT
+                    patch_path TEXT,
+                    issue_title TEXT,
+                    issue_url TEXT,
+                    branch TEXT,
+                    pr_urls TEXT,
+                    last_event TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_tasks_repo_created
                     ON tasks (repo_key, created_at DESC);
@@ -89,6 +94,11 @@ class StateStore:
                 "output_tokens": "ALTER TABLE tasks ADD COLUMN output_tokens INTEGER DEFAULT 0;",
                 "total_tokens": "ALTER TABLE tasks ADD COLUMN total_tokens INTEGER DEFAULT 0;",
                 "patch_path": "ALTER TABLE tasks ADD COLUMN patch_path TEXT;",
+                "issue_title": "ALTER TABLE tasks ADD COLUMN issue_title TEXT;",
+                "issue_url": "ALTER TABLE tasks ADD COLUMN issue_url TEXT;",
+                "branch": "ALTER TABLE tasks ADD COLUMN branch TEXT;",
+                "pr_urls": "ALTER TABLE tasks ADD COLUMN pr_urls TEXT;",
+                "last_event": "ALTER TABLE tasks ADD COLUMN last_event TEXT;",
             }
             for col_name, ddl in migrations.items():
                 if col_name not in cols:
@@ -157,8 +167,9 @@ class StateStore:
                     job_id, repo_key, issue_number, comment_id, mode,
                     backend, model_id, effort, status, reply_comment_id,
                     error, created_at, updated_at, session_id, cleaned_at,
-                    input_tokens, output_tokens, total_tokens, patch_path
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    input_tokens, output_tokens, total_tokens, patch_path,
+                    issue_title, issue_url, branch, pr_urls, last_event
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task.job_id,
@@ -180,6 +191,11 @@ class StateStore:
                     int(task.output_tokens or 0),
                     int(task.total_tokens or 0),
                     task.patch_path,
+                    task.issue_title,
+                    task.issue_url,
+                    task.branch,
+                    task.pr_urls,
+                    task.last_event,
                 ),
             )
             self._conn.commit()
@@ -196,6 +212,11 @@ class StateStore:
         output_tokens: int | None = None,
         total_tokens: int | None = None,
         patch_path: str | None = None,
+        issue_title: str | None = None,
+        issue_url: str | None = None,
+        branch: str | None = None,
+        pr_urls: str | None = None,
+        last_event: str | None = None,
     ) -> None:
         now = utc_now_iso()
         fields: list[str] = ["updated_at = ?"]
@@ -224,6 +245,21 @@ class StateStore:
         if patch_path is not None:
             fields.append("patch_path = ?")
             params.append(patch_path)
+        if issue_title is not None:
+            fields.append("issue_title = ?")
+            params.append(issue_title)
+        if issue_url is not None:
+            fields.append("issue_url = ?")
+            params.append(issue_url)
+        if branch is not None:
+            fields.append("branch = ?")
+            params.append(branch)
+        if pr_urls is not None:
+            fields.append("pr_urls = ?")
+            params.append(pr_urls)
+        if last_event is not None:
+            fields.append("last_event = ?")
+            params.append(last_event)
         params.append(job_id)
 
         with self._lock:
@@ -263,6 +299,11 @@ class StateStore:
             output_tokens=int(row["output_tokens"] or 0),
             total_tokens=int(row["total_tokens"] or 0),
             patch_path=row["patch_path"],
+            issue_title=row["issue_title"],
+            issue_url=row["issue_url"],
+            branch=row["branch"],
+            pr_urls=row["pr_urls"],
+            last_event=row["last_event"],
         )
 
     def get_task(self, job_id: str) -> TaskRecord | None:
@@ -282,6 +323,35 @@ class StateStore:
                 LIMIT ?
                 """,
                 (repo_key, limit),
+            ).fetchall()
+            return [self._row_to_task(r) for r in rows]
+
+    def list_recent_tasks_all(
+        self,
+        *,
+        limit: int = 100,
+        since_iso: str | None = None,
+        include_weixin_chat: bool = False,
+    ) -> list[TaskRecord]:
+        """Return recent tasks across all repositories ordered newest-first."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if since_iso:
+            clauses.append("created_at >= ?")
+            params.append(since_iso)
+        if not include_weixin_chat:
+            clauses.append("repo_key != 'weixin:chat'")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM tasks
+                {where_sql}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
             ).fetchall()
             return [self._row_to_task(r) for r in rows]
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from coding_bot.models import Comment, IssueOrPR
+from coding_bot.models import Comment, IssueOrPR, RemoteItemStatus
 
 
 class ProviderError(RuntimeError):
@@ -61,3 +61,17 @@ class ForgeProvider(ABC):
     @abstractmethod
     def repo_clone_url(self, repo_slug: str) -> str:
         """Return the HTTPS clone URL for a repository."""
+
+    def get_remote_item_status(self, repo_slug: str, number: int) -> RemoteItemStatus:
+        """Fetch live Issue/PR state plus CI check & review blockers (best-effort default)."""
+        item = self.get_issue_or_pr(repo_slug, number)
+        return RemoteItemStatus(
+            repo_slug=repo_slug,
+            number=item.number,
+            is_pr=item.is_pr,
+            state=item.state,
+            title=item.title,
+            html_url=item.html_url,
+            head_sha=item.head_sha,
+            head_branch=item.head_branch,
+        )

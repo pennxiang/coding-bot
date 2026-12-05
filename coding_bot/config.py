@@ -166,6 +166,16 @@ class AgentConfig:
 
 
 @dataclass(frozen=True)
+class DashboardConfig:
+    """Built-in local HTTP task board dashboard settings."""
+
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8765
+    cache_ttl_sec: int = 30
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """Root validated application configuration."""
 
@@ -175,6 +185,7 @@ class AppConfig:
     agents: dict[str, AgentConfig]
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
     weixin: WeixinConfig | None = None
+    dashboard: DashboardConfig | None = None
 
     def get_mode_defaults(self, mode: str) -> ModeDefaultsConfig:
         if mode in self.general.mode_defaults:
@@ -333,6 +344,31 @@ def _parse_weixin(raw_wx: Any, work_root: Path) -> WeixinConfig | None:
         chat_effort=chat_effort,
         chat_timeout_sec=chat_timeout_sec,
         chat_session_ttl_hours=chat_session_ttl_hours,
+    )
+
+
+def _parse_dashboard(raw_dash: Any) -> DashboardConfig | None:
+    if raw_dash is None:
+        return None
+    if not isinstance(raw_dash, dict):
+        raise ConfigError("[dashboard] must be a table")
+    enabled = raw_dash.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError("[dashboard].enabled must be a boolean")
+    host_raw = raw_dash.get("host", "127.0.0.1")
+    if not isinstance(host_raw, str) or not host_raw.strip():
+        raise ConfigError("[dashboard].host must be a non-empty string")
+    port = raw_dash.get("port", 8765)
+    if not isinstance(port, int) or isinstance(port, bool) or port < 0 or port > 65535:
+        raise ConfigError("[dashboard].port must be an integer 0..65535")
+    cache_ttl_sec = raw_dash.get("cache_ttl_sec", 30)
+    if not isinstance(cache_ttl_sec, int) or isinstance(cache_ttl_sec, bool) or cache_ttl_sec < 0:
+        raise ConfigError("[dashboard].cache_ttl_sec must be a non-negative integer")
+    return DashboardConfig(
+        enabled=enabled,
+        host=host_raw.strip(),
+        port=port,
+        cache_ttl_sec=cache_ttl_sec,
     )
 
 
@@ -661,6 +697,7 @@ def load_config(path: str | Path) -> AppConfig:
 
     notifications = _parse_notifications(raw.get("notifications"))
     weixin = _parse_weixin(raw.get("weixin"), general.work_root)
+    dashboard = _parse_dashboard(raw.get("dashboard"))
 
     return AppConfig(
         general=general,
@@ -669,6 +706,7 @@ def load_config(path: str | Path) -> AppConfig:
         agents=agents,
         notifications=notifications,
         weixin=weixin,
+        dashboard=dashboard,
     )
 
 

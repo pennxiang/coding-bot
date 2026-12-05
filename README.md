@@ -13,7 +13,8 @@ Personal 24/7 Git coding agent daemon (zero external Python dependencies, Python
 - **Per-issue concurrency & long-running resilience**: Different PRs/Issues in the same repository run concurrently via isolated worktrees up to dual global limits (`max_concurrent_jobs` / `max_concurrent_write_jobs`), while same-issue tasks stay serialized. Uses real-time `stream-json` logging, structured `result.status` validation, error classification with per-backend 429 global cooldown + single-probe recovery + automatic `--resume` retries, separate `idle_timeout_sec` stall detection, automatic `.patch` backup on write failure, and `@trigger resume [job_id]` session continuation.
 - **Post-push hooks & Phase-2 automation**: Supports declarative `post_push_cmd` / `post_push_comment` per repository plus dynamic agentic `post_push_task` turns executed on the clean, already-pushed `HEAD` before worktree cleanup (ideal for commit-bound review evidence upload, PR body refresh, or `/ci build` triggers).
 - **Out-of-band progress & quota guard**: Keeps Gitea/GitHub threads clean (placeholder + final result only) while streaming live status cards via Telegram Bot (`editMessageText` in place) or Webhook, tracking daily token usage, enforcing optional daily circuit breakers, and querying/alerting on `agy usage --json`.
-- **Personal WeChat ClawBot (`[weixin]`, zero dependencies)**: Native Python stdlib client for Tencent's iLink Bot protocol (`coding-bot weixin-login` QR scan) supporting bidirectional WeChat DM commands (`status`, `usage`, `cancel`, `<repo> #<num> ...`), pure natural-language read-only assistant mode with multi-turn session TTL (`new` to reset), and best-effort completion alerts.
+- **Personal WeChat ClawBot (`[weixin]`, zero dependencies)**: Native Python stdlib client for Tencent's iLink Bot protocol (`coding-bot weixin-login` QR scan) supporting bidirectional WeChat DM commands (`status`, `board` / `看板`, `usage`, `cancel`, `<repo> #<num> ...`), pure natural-language read-only assistant mode with multi-turn session TTL (`new` to reset), and best-effort completion alerts.
+- **Built-in Task Board & Web Dashboard (`[dashboard]`, zero dependencies)**: Aggregates SQLite task history with live Gitea/GitHub Issue/PR status (`open`/`merged`/`closed`), merge conflicts, CI check runs / commit statuses, and review states (`APPROVED` / `REQUEST_CHANGES`) to pinpoint exactly where every item is blocked. Viewable via local Web UI (`http://127.0.0.1:8765`, embedded in `run` or standalone `coding-bot dashboard`), CLI (`coding-bot board [--json]`), or WeChat (`board` / `看板`).
 
 ## Trigger Syntax
 
@@ -51,9 +52,11 @@ Examples (with `triggers = ["@coding-bot"]`, customizable to any prefix in `conf
    python3 -m coding_bot check-config --config config.toml
    python3 -m coding_bot doctor --config config.toml
    ```
-4. Test a single poll or manual GC pass:
+4. Test a single poll, view the task board, or run a manual GC pass:
    ```bash
    python3 -m coding_bot -v poll-once --config config.toml
+   python3 -m coding_bot board --config config.toml
+   python3 -m coding_bot dashboard --config config.toml --port 8765
    python3 -m coding_bot gc --config config.toml
    ```
 5. Run 24/7 via macOS `launchd` LaunchAgent or detached `tmux`:

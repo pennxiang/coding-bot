@@ -138,6 +138,14 @@ allow_push_others_pr = false
 # Optional comment automatically posted to the target PR after push (e.g., "/ci build"):
 # post_push_comment = ""
 
+# ---- Local Web Task Board Dashboard (optional, zero dependencies) ----
+# Shows live Issue/PR status (open/merged/closed), CI checks, review blockers, and job logs.
+# [dashboard]
+# enabled = true
+# host = "127.0.0.1"
+# port = 8765
+# cache_ttl_sec = 30
+
 # ---- Headless CLI Backends ----
 [agents.agy]
 bin = "agy"

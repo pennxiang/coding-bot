@@ -128,3 +128,45 @@ class TaskRecord:
     output_tokens: int = 0
     total_tokens: int = 0
     patch_path: str | None = None
+    issue_title: str | None = None
+    issue_url: str | None = None
+    branch: str | None = None
+    pr_urls: str | None = None
+    last_event: str | None = None
+
+
+@dataclass(frozen=True)
+class CheckStatus:
+    """One CI / merge-gate check status on a PR head commit."""
+
+    context: str
+    state: str  # success | failure | error | pending
+    description: str = ""
+    target_url: str = ""
+
+
+@dataclass(frozen=True)
+class ReviewSummary:
+    """Latest review decision by a single reviewer on a PR."""
+
+    reviewer: str
+    state: str  # APPROVED | REQUEST_CHANGES | COMMENTED
+
+
+@dataclass(frozen=True)
+class RemoteItemStatus:
+    """Live forge state for an Issue or Pull Request (including CI & review blockers)."""
+
+    repo_slug: str
+    number: int
+    is_pr: bool
+    state: str  # open | closed | merged | unknown
+    title: str = ""
+    html_url: str = ""
+    head_sha: str = ""
+    head_branch: str = ""
+    mergeable: bool | None = None
+    draft: bool = False
+    checks: tuple[CheckStatus, ...] = ()
+    reviews: tuple[ReviewSummary, ...] = ()
+    error: str = ""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import random
@@ -15,7 +16,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from coding_bot.board import BoardService, format_board_text
 from coding_bot.config import AppConfig, ProviderConfig, RepoConfig, resolve_token
+from coding_bot.dashboard import DashboardServer
 from coding_bot.formatter import (
     extract_json_block,
     render_placeholder,
@@ -280,6 +283,25 @@ class CodingBotDaemon:
             git_mgr=self.git_mgr,
             providers=self._providers,
         )
+        dash_ttl = (
+            float(self.config.dashboard.cache_ttl_sec)
+            if self.config.dashboard is not None
+            else 30.0
+        )
+        self.board = BoardService(
+            config=self.config,
+            store=self.store,
+            providers=self._providers,
+            cache_ttl_sec=dash_ttl,
+        )
+        self.dashboard_server: DashboardServer | None = None
+        if self.config.dashboard is not None and self.config.dashboard.enabled:
+            self.dashboard_server = DashboardServer(
+                board_service=self.board,
+                logs_dir=self.config.general.work_root / "logs",
+                host=self.config.dashboard.host,
+                port=self.config.dashboard.port,
+            )
 
         self.weixin_bridge: WeixinBridge | None = None
         if self.config.weixin is not None and self.config.weixin.enabled:
@@ -966,6 +988,13 @@ class CodingBotDaemon:
             issue = job.provider.get_issue_or_pr(job.repo_cfg.slug, job.comment.issue_number)
             if issue.html_url:
                 issue_html_url = issue.html_url
+            self.store.update_task(
+                job.job_id,
+                issue_title=issue.title or None,
+                issue_url=issue_html_url or None,
+                branch=issue.head_branch or None,
+                last_event="preparing worktree",
+            )
             last_snap = ProgressSnapshot(
                 job_id=job.job_id,
                 bot_name=bot_name,
@@ -1028,6 +1057,9 @@ class CodingBotDaemon:
                     pr_base_for_new_pr = issue.base_branch or "main"
                     open_draft_pr = True
 
+            if target_branch_for_push:
+                self.store.update_task(job.job_id, branch=target_branch_for_push)
+
             clone_url = issue.base_clone_url or job.provider.repo_clone_url(job.repo_cfg.slug)
             with self._get_repo_git_lock(repo_key):
                 worktree_path = self.git_mgr.prepare_worktree(
@@ -1064,12 +1096,26 @@ class CodingBotDaemon:
                 else (is_write_mode and self.config.general.skip_permissions_on_write)
             )
 
+            last_event_persisted_at = 0.0
+            last_event_persisted_val = ""
+
             def _on_progress(ev: dict[str, Any]) -> None:
-                nonlocal last_snap
+                nonlocal last_snap, last_event_persisted_at, last_event_persisted_val
                 sid = str(ev.get("session_id") or "")
                 if sid and sid not in accumulated_sessions:
                     accumulated_sessions.append(sid)
                     self.store.update_task(job.job_id, session_id=",".join(accumulated_sessions))
+                ev_text = str(ev.get("last_event") or "")
+                now_mono = time.monotonic()
+                is_important_ev = any(
+                    k in ev_text.lower() for k in ("429", "rate-limit", "retrying", "cooldown")
+                )
+                if ev_text and ev_text != last_event_persisted_val and (
+                    is_important_ev or (now_mono - last_event_persisted_at) >= 10.0
+                ):
+                    last_event_persisted_at = now_mono
+                    last_event_persisted_val = ev_text
+                    self.store.update_task(job.job_id, last_event=ev_text[:200])
                 last_snap = ProgressSnapshot(
                     job_id=job.job_id,
                     bot_name=bot_name,
@@ -1078,10 +1124,10 @@ class CodingBotDaemon:
                     mode=effective_mode,
                     backend=job.cmd.backend,
                     model_id=job.cmd.model_id,
-                    elapsed_sec=float(ev.get("elapsed_sec") or (time.monotonic() - started)),
+                    elapsed_sec=float(ev.get("elapsed_sec") or (now_mono - started)),
                     last_activity_age_sec=float(ev.get("last_activity_age_sec") or 0.0),
                     step_count=int(ev.get("step_count") or 0),
-                    last_event=str(ev.get("last_event") or ""),
+                    last_event=ev_text,
                     total_tokens=int(ev.get("total_tokens") or 0),
                     html_url=issue_html_url,
                 )
@@ -1208,6 +1254,7 @@ class CodingBotDaemon:
                 input_tokens=accumulated_tokens["input"],
                 output_tokens=accumulated_tokens["output"],
                 total_tokens=accumulated_tokens["total"],
+                last_event="completed" if final_status == "succeeded" else final_status,
             )
             final_snap = ProgressSnapshot(
                 job_id=job.job_id,
@@ -1272,6 +1319,7 @@ class CodingBotDaemon:
                 output_tokens=accumulated_tokens["output"],
                 total_tokens=accumulated_tokens["total"],
                 patch_path=saved_patch_path or None,
+                last_event=err_status,
             )
             err_lines = (
                 ["该任务已被取消。"]
@@ -1722,6 +1770,7 @@ class CodingBotDaemon:
         target_pr_number = issue.number if issue.is_pr else 0
         target_pr_url = issue.html_url if issue.is_pr else ""
         post_push_sections: list[str] = []
+        created_pr_records: list[dict[str, Any]] = []
 
         if primary_dirty:
             commit_sha = self.git_mgr.commit_and_push(
@@ -1757,6 +1806,18 @@ class CodingBotDaemon:
                 created_pr_url = pr_url
                 target_pr_number = pr_num
                 target_pr_url = pr_url
+                created_pr_records.append(
+                    {
+                        "repo": job.repo_cfg.slug,
+                        "number": pr_num,
+                        "url": pr_url,
+                        "branch": target_branch,
+                    }
+                )
+                self.store.update_task(
+                    job.job_id,
+                    pr_urls=json.dumps(created_pr_records, ensure_ascii=False),
+                )
                 extra_lines.append(f"- **PR**: #{pr_num} {pr_url}")
                 if template_warnings:
                     extra_lines.append(
@@ -1848,6 +1909,18 @@ class CodingBotDaemon:
             )
             if not created_pr_url:
                 created_pr_url = sib_pr_url
+            created_pr_records.append(
+                {
+                    "repo": sib_cfg.slug,
+                    "number": sib_pr_num,
+                    "url": sib_pr_url,
+                    "branch": sib_branch,
+                }
+            )
+            self.store.update_task(
+                job.job_id,
+                pr_urls=json.dumps(created_pr_records, ensure_ascii=False),
+            )
             extra_lines.append(
                 f"- **Cross-Repo Draft PR (`{sib_cfg.slug}`)**: #{sib_pr_num} {sib_pr_url} "
                 f"(branch `{sib_branch}`, commit `{sib_sha[:12]}`)"
@@ -2056,16 +2129,17 @@ class CodingBotDaemon:
             chat_tip = ""
             if wx_cfg is not None and wx_cfg.chat_enabled:
                 chat_tip = (
-                    "\n5. new / 重置 — 清空微信自由对话上下文\n"
-                    "6. 直接发送自然语言 — 只读查询本地仓库/代码（仅限本人，不改文件）"
+                    "\n6. new / 重置 — 清空微信自由对话上下文\n"
+                    "7. 直接发送自然语言 — 只读查询本地仓库/代码（仅限本人，不改文件）"
                 )
             return (
                 f"📖 {bot_name} 微信指令帮助\n"
                 f"可用仓库：{repo_names}\n\n"
                 "1. status — 查看运行中与最近任务\n"
-                "2. usage — 查看今日 Token 与订阅余量\n"
-                "3. cancel [仓库] #<编号> — 取消任务\n"
-                "4. <仓库> #<编号> [mode] [说明] — 触发 Gitea/GitHub 任务"
+                "2. board / 看板 [天数] — 查看任务看板、PR 合入状态与 CI/Review 卡点\n"
+                "3. usage — 查看今日 Token 与订阅余量\n"
+                "4. cancel [仓库] #<编号> — 取消任务\n"
+                "5. <仓库> #<编号> [mode] [说明] — 触发 Gitea/GitHub 任务"
                 f"{chat_tip}\n\n"
                 "示例：\n"
                 f"- {sample_repo} #123 ask 分析一下原因\n"
@@ -2075,6 +2149,16 @@ class CodingBotDaemon:
 
         if head in ("new", "/new", "reset", "/reset", "重置", "新对话"):
             return self._reset_weixin_chat_session(msg.from_user_id)
+
+        if head in ("board", "/board", "看板"):
+            days = 7
+            if len(tokens) >= 2 and tokens[1].isdigit():
+                days = max(0, min(int(tokens[1]), 90))
+            snap = self.board.get_snapshot(days=days)
+            text_out = format_board_text(snap, max_per_bucket=6)
+            if self.dashboard_server is not None:
+                text_out += f"\n\n🌐 本地 Web 看板：{self.dashboard_server.url}"
+            return text_out
 
         if head in ("usage", "/usage"):
             agy_cfg = self.config.agents.get("agy")
@@ -2401,8 +2485,10 @@ class CodingBotDaemon:
             return reply
 
     def stop(self) -> None:
-        """Stop polling, WeChat bridge, worker pool, and store."""
+        """Stop polling, dashboard server, WeChat bridge, worker pool, and store."""
         self._stop_event.set()
+        if self.dashboard_server is not None:
+            self.dashboard_server.stop()
         if self.weixin_bridge is not None:
             self.weixin_bridge.stop()
         if self._executor is not None:
@@ -2411,13 +2497,23 @@ class CodingBotDaemon:
         self.store.close()
 
     def run_forever(self) -> None:
-        """Run the 24/7 polling loop, WeChat bridge, periodic quota checks, and lifecycle GC."""
+        """Run the 24/7 polling loop, dashboard server, WeChat bridge, periodic quota checks, and lifecycle GC."""
         logger.info(
             "coding-bot started watching %d repo(s) (max_concurrent_jobs=%d, max_write=%d)",
             len(self.config.repos),
             self.config.general.max_concurrent_jobs,
             self.config.general.max_concurrent_write_jobs,
         )
+        if self.dashboard_server is not None:
+            try:
+                self.dashboard_server.start_background()
+            except OSError as exc:
+                logger.warning(
+                    "Failed to start Web dashboard on %s:%d: %s",
+                    self.dashboard_server.host,
+                    self.dashboard_server.port,
+                    exc,
+                )
         if self.weixin_bridge is not None:
             self.weixin_bridge.start()
         try:

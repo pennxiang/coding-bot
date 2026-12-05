@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from coding_bot.config import ProviderConfig
-from coding_bot.models import Comment, IssueOrPR
+from coding_bot.models import CheckStatus, Comment, IssueOrPR, RemoteItemStatus, ReviewSummary
 from coding_bot.providers.base import ForgeProvider, ProviderError
 
 _ISSUE_NUM_RE = re.compile(r"/issues/(\d+)$")
@@ -250,3 +250,103 @@ class GitHubProvider(ForgeProvider):
         # Enterprise GitHub: strip /api/v3 if present
         web_base = re.sub(r"/api/v3$", "", self.base_url)
         return f"{web_base}/{repo_slug}.git"
+
+    def get_remote_item_status(self, repo_slug: str, number: int) -> RemoteItemStatus:
+        owner, repo = repo_slug.split("/", 1)
+        issue = self._request("GET", f"/repos/{owner}/{repo}/issues/{number}") or {}
+        if "pull_request" not in issue:
+            return RemoteItemStatus(
+                repo_slug=repo_slug,
+                number=int(issue.get("number", number)),
+                is_pr=False,
+                state=str(issue.get("state") or "open").lower(),
+                title=str(issue.get("title") or ""),
+                html_url=str(issue.get("html_url") or ""),
+            )
+
+        pr = self._request("GET", f"/repos/{owner}/{repo}/pulls/{number}") or {}
+        head = pr.get("head") or {}
+        head_sha = str(head.get("sha") or "")
+        head_branch = str(head.get("ref") or "")
+        merged = bool(pr.get("merged")) or bool(pr.get("merged_at"))
+        state = "merged" if merged else str(pr.get("state") or "open").lower()
+        mergeable = pr.get("mergeable") if isinstance(pr.get("mergeable"), bool) else None
+
+        seen_ctx: dict[str, CheckStatus] = {}
+        if state == "open" and head_sha:
+            try:
+                cr_resp = self._request(
+                    "GET", f"/repos/{owner}/{repo}/commits/{head_sha}/check-runs"
+                )
+                for cr in (cr_resp or {}).get("check_runs") or []:
+                    if not isinstance(cr, dict):
+                        continue
+                    name = str(cr.get("name") or "").strip()
+                    if not name:
+                        continue
+                    status_val = str(cr.get("status") or "").lower()
+                    concl = str(cr.get("conclusion") or "").lower()
+                    if status_val != "completed":
+                        mapped = "pending"
+                    elif concl in ("success", "neutral", "skipped"):
+                        mapped = "success"
+                    else:
+                        mapped = "failure"
+                    seen_ctx[name] = CheckStatus(
+                        context=name,
+                        state=mapped,
+                        description=concl or status_val,
+                        target_url=str(cr.get("html_url") or ""),
+                    )
+            except ProviderError:
+                pass
+            try:
+                st_resp = self._request("GET", f"/repos/{owner}/{repo}/commits/{head_sha}/status")
+                for st in (st_resp or {}).get("statuses") or []:
+                    if not isinstance(st, dict):
+                        continue
+                    ctx = str(st.get("context") or "").strip()
+                    if ctx and ctx not in seen_ctx:
+                        seen_ctx[ctx] = CheckStatus(
+                            context=ctx,
+                            state=str(st.get("state") or "pending").lower(),
+                            description=str(st.get("description") or "").strip(),
+                            target_url=str(st.get("target_url") or "").strip(),
+                        )
+            except ProviderError:
+                pass
+
+        reviews: list[ReviewSummary] = []
+        if state == "open":
+            try:
+                raw_reviews = self._request("GET", f"/repos/{owner}/{repo}/pulls/{number}/reviews")
+                by_user: dict[str, str] = {}
+                for rv in raw_reviews or []:
+                    if not isinstance(rv, dict):
+                        continue
+                    r_state = str(rv.get("state") or "").upper()
+                    if r_state not in ("APPROVED", "CHANGES_REQUESTED"):
+                        continue
+                    uname = str((rv.get("user") or {}).get("login") or "").strip()
+                    if uname:
+                        by_user[uname] = (
+                            "REQUEST_CHANGES" if r_state == "CHANGES_REQUESTED" else r_state
+                        )
+                reviews = [ReviewSummary(reviewer=u, state=s) for u, s in by_user.items()]
+            except ProviderError:
+                pass
+
+        return RemoteItemStatus(
+            repo_slug=repo_slug,
+            number=int(pr.get("number", number)),
+            is_pr=True,
+            state=state,
+            title=str(pr.get("title") or ""),
+            html_url=str(pr.get("html_url") or ""),
+            head_sha=head_sha,
+            head_branch=head_branch,
+            mergeable=mergeable,
+            draft=bool(pr.get("draft")),
+            checks=tuple(seen_ctx.values()),
+            reviews=tuple(reviews),
+        )
