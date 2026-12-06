@@ -48,6 +48,7 @@ from coding_bot.prompts import (
 )
 from coding_bot.providers import create_provider
 from coding_bot.providers.base import ForgeProvider
+from coding_bot.sessions import SessionLedger, format_sessions_text
 from coding_bot.quota import (
     QuotaReport,
     fetch_agy_usage,
@@ -296,6 +297,8 @@ class CodingBotDaemon:
             cache_ttl_sec=30.0,
         )
 
+        self.session_ledger = SessionLedger(self.store.db_path)
+
         self.inbox_watcher: InboxWatcher | None = None
         if self.config.inbox is not None and self.config.inbox.enabled:
             self.inbox_watcher = InboxWatcher(
@@ -303,6 +306,7 @@ class CodingBotDaemon:
                 store=self.store,
                 providers=self._providers,
                 notifier=self.notifier,
+                session_ledger=self.session_ledger,
             )
 
     def _get_issue_lock(self, repo_key: str, issue_num: int) -> threading.Lock:
@@ -2128,9 +2132,10 @@ class CodingBotDaemon:
                 "1. status — 查看运行中与最近任务\n"
                 "2. board / 看板 [天数] — 查看任务看板、PR 合入状态与 CI/Review 卡点\n"
                 "3. inbox / 消息 [条数] — 查看最近精选提醒（评论/Review/CI）\n"
-                "4. usage — 查看今日 Token 与订阅余量\n"
-                "5. cancel [仓库] #<编号> — 取消任务\n"
-                "6. <仓库> #<编号> [mode] [说明] — 触发 Gitea/GitHub 任务"
+                "4. sessions / 会话 [条数] — 查看已登记的 PR/分支产出机器与会话台账\n"
+                "5. usage — 查看今日 Token 与订阅余量\n"
+                "6. cancel [仓库] #<编号> — 取消任务\n"
+                "7. <仓库> #<编号> [mode] [说明] — 触发 Gitea/GitHub 任务"
                 f"{chat_tip}\n\n"
                 "示例：\n"
                 f"- {sample_repo} #123 ask 分析一下原因\n"
@@ -2146,6 +2151,13 @@ class CodingBotDaemon:
                 return "📭 精选消息监听（[inbox]）尚未在 config.toml 中启用。"
             rows = self.store.list_recent_inbox_events(limit=limit, only_notified=True)
             return format_inbox_history_text(rows, bot_name=bot_name)
+
+        if head in ("sessions", "/sessions", "会话", "台账"):
+            limit = 10
+            if len(tokens) >= 2 and tokens[1].isdigit():
+                limit = max(1, min(int(tokens[1]), 30))
+            items = self.session_ledger.list_branches(limit=limit)
+            return format_sessions_text(items)
 
         if head in ("new", "/new", "reset", "/reset", "重置", "新对话"):
             return self._reset_channel_chat_session(msg.channel, msg.user_id)
@@ -2508,6 +2520,10 @@ class CodingBotDaemon:
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=False)
             self._executor = None
+        try:
+            self.session_ledger.close()
+        except Exception:
+            pass
         self.store.close()
 
     def run_forever(self) -> None:

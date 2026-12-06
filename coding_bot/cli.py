@@ -21,6 +21,7 @@ from coding_bot.notifier import NullNotifier, ProgressSnapshot, create_notifier
 from coding_bot.parser import CommandParseError, parse_comment
 from coding_bot.providers import create_provider
 from coding_bot.quota import fetch_agy_usage, format_quota_markdown
+from coding_bot.sessions import dispatch_session_command, register_session_subcommands
 from coding_bot.store import StateStore
 from coding_bot.weixin import (
     WeixinCredentials,
@@ -815,6 +816,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_plist.add_argument("--config", default="config.toml", help="Path to config.toml")
     p_plist.add_argument("--label", default="com.user.coding-bot", help="launchd service label")
     p_plist.add_argument("--output", default="", help="Optional output .plist path (stdout if omitted)")
+
+    register_session_subcommands(sub)
     return parser
 
 
@@ -849,6 +852,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_init(args)
         if args.command == "render-plist":
             return _cmd_render_plist(args)
+        if args.command in ("session", "attach"):
+            return dispatch_session_command(args)
         return 2
     except (ConfigError, CommandParseError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

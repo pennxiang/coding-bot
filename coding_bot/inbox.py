@@ -8,6 +8,7 @@ import logging
 import re
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -23,6 +24,7 @@ from coding_bot.models import (
 from coding_bot.notifier import FORGE_EVENT_LABELS, Notifier, format_forge_event_text
 from coding_bot.parser import is_bot_reply
 from coding_bot.providers.base import ForgeProvider, ProviderError
+from coding_bot.sessions.ledger import SessionLedger
 from coding_bot.store import StateStore, utc_now_iso
 
 logger = logging.getLogger("coding_bot.inbox")
@@ -121,6 +123,7 @@ class InboxWatcher:
         store: StateStore,
         providers: dict[str, ForgeProvider],
         notifier: Notifier,
+        session_ledger: SessionLedger | None = None,
         item_cache_ttl_sec: float = 300.0,
         bot_touched_days: int = 30,
         clock: Callable[[], float] = time.time,
@@ -130,6 +133,7 @@ class InboxWatcher:
         self.store = store
         self.providers = providers
         self.notifier = notifier
+        self.session_ledger = session_ledger
         self.item_cache_ttl_sec = item_cache_ttl_sec
         self.bot_touched_days = bot_touched_days
         self._clock = clock
@@ -241,14 +245,38 @@ class InboxWatcher:
         self._cache_item(repo_cfg.repo_key, item)
         return item
 
+    def _enrich_with_session_hint(self, event: ForgeEvent) -> ForgeEvent:
+        """Attach origin host/client/session_name and `attach` hint when tracked in ledger."""
+        if (
+            self.session_ledger is None
+            or event.issue_number <= 0
+            or event.event_type not in ("ci_failed", "review_changes", "review_comment", "mention")
+        ):
+            return event
+        try:
+            tracked = self.session_ledger.get_by_repo_pr(event.repo_slug, event.issue_number)
+        except Exception:
+            return event
+        if tracked is None or tracked.latest_session is None:
+            return event
+        sess = tracked.latest_session
+        sid_part = f" ({sess.session_id[:10]})" if sess.session_id else ""
+        name_part = f" · 「{sess.session_name[:36]}」" if sess.session_name else ""
+        extra = (
+            f"来源会话：{sess.host_id} · {sess.client_id}{name_part}{sid_part}",
+            f"恢复现场：coding-bot attach {tracked.display_ref}",
+        )
+        return replace(event, details=(*event.details, *extra))
+
     def _emit_event(self, event: ForgeEvent, *, notify: bool = True) -> bool:
         """Persist dedupe record and push via unified Notifier if newly recorded and `notify=True`."""
         inserted = self.store.record_inbox_event(event, notified=notify)
         if not inserted:
             return False
         if notify:
+            enriched = self._enrich_with_session_hint(event)
             try:
-                self.notifier.on_forge_event(event)
+                self.notifier.on_forge_event(enriched)
             except Exception as exc:
                 logger.warning("Inbox notifier failed for %s: %s", event.dedupe_key, exc)
         return True
@@ -421,6 +449,23 @@ class InboxWatcher:
         touched = self._touched_issues(repo_key)
         emitted = 0
         for pr in open_prs:
+            if self.session_ledger is not None and pr.head_branch:
+                try:
+                    self.session_ledger.bind_pr(
+                        repo_cfg.slug,
+                        pr.head_branch,
+                        pr.number,
+                        pr_title=pr.title,
+                        pr_url=pr.html_url,
+                        pr_state=pr.state,
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Failed to backfill session PR link for %s#%d: %s",
+                        repo_cfg.slug,
+                        pr.number,
+                        exc,
+                    )
             if not self._is_item_relevant(repo_key, pr, watch_users, touched=touched):
                 continue
 

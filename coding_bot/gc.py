@@ -153,6 +153,14 @@ class LifecycleCleaner:
                         count += 1
         return count
 
+    def _delete_attach_worktree(self, repo_cfg: RepoConfig, issue_number: int) -> None:
+        short = re.sub(r"[^A-Za-z0-9._-]+", "-", repo_cfg.slug.rsplit("/", 1)[-1]).strip("-")
+        wt_path = self.config.general.work_root / "attach-worktrees" / f"{short}-pr-{issue_number}"
+        if wt_path.is_dir():
+            shutil.rmtree(wt_path, ignore_errors=True)
+            if repo_cfg.local_path is not None and repo_cfg.local_path.is_dir():
+                self.git_mgr.prune_worktrees(repo_cfg.local_path)
+
     def _delete_pr_ref(self, repo_cfg: RepoConfig, issue_number: int) -> None:
         if repo_cfg.local_path is not None:
             self.git_mgr.delete_ref(
@@ -240,6 +248,7 @@ class LifecycleCleaner:
 
             if cleaned_any_for_closed:
                 self._delete_pr_ref(repo_cfg, issue_number)
+                self._delete_attach_worktree(repo_cfg, issue_number)
 
         stats["logs_deleted"] += self._sweep_expired_logs(self.config.general.log_retention_days)
         self.store.checkpoint_wal()
