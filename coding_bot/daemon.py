@@ -17,6 +17,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from coding_bot.board import BoardService, format_board_text
+from coding_bot.channels import (
+    InboundMessage,
+    MessageChannel,
+    compose_channel_notifier,
+    create_channels,
+)
 from coding_bot.config import AppConfig, ProviderConfig, RepoConfig, resolve_token
 from coding_bot.formatter import (
     extract_json_block,
@@ -30,11 +36,8 @@ from coding_bot.git_ops import GitWorkspaceManager, is_protected_branch
 from coding_bot.inbox import InboxWatcher, format_inbox_history_text
 from coding_bot.models import AgentResult, Comment, IssueOrPR, ParsedCommand, RepoContext, TaskRecord
 from coding_bot.notifier import (
-    CompositeNotifier,
     Notifier,
-    NullNotifier,
     ProgressSnapshot,
-    create_notifier,
 )
 from coding_bot.parser import CommandParseError, is_bot_reply, parse_comment
 from coding_bot.prompts import (
@@ -55,14 +58,7 @@ from coding_bot.repo_context import load_repo_context
 from coding_bot.runners import create_runner
 from coding_bot.runners.base import AgentRunner, classify_cli_error
 from coding_bot.store import StateStore, utc_now_iso
-from coding_bot.weixin import (
-    WeixinBridge,
-    WeixinILinkClient,
-    WeixinMessage,
-    WeixinNotifier,
-    WeixinStateCache,
-    load_weixin_credentials,
-)
+from coding_bot.weixin import WeixinMessage
 from coding_bot.workspace import WorkspaceRepo, discover_workspace_repos, format_workspace_catalog
 
 logger = logging.getLogger("coding_bot.daemon")
@@ -217,6 +213,7 @@ class CodingBotDaemon:
         runner_factory: Callable[[str, Any, Path], AgentRunner] = create_runner,
         token_resolver: Callable[[ProviderConfig], str] = resolve_token,
         notifier: Notifier | None = None,
+        channels: list[MessageChannel] | None = None,
         quota_fetcher: Callable[[str], QuotaReport] | None = None,
         start_workers: bool = True,
         rate_limit_governor: BackendRateLimitGovernor | None = None,
@@ -232,7 +229,13 @@ class CodingBotDaemon:
         self._provider_factory = provider_factory
         self._runner_factory = runner_factory
         self._token_resolver = token_resolver
-        self.notifier = notifier or create_notifier(self.config.notifications)
+        self.channels: list[MessageChannel] = (
+            list(channels) if channels is not None else create_channels(self.config)
+        )
+        self._channels_by_name: dict[str, MessageChannel] = {
+            ch.name: ch for ch in self.channels if ch.name
+        }
+        self.notifier = compose_channel_notifier(self.channels, extra_notifier=notifier)
         self._quota_fetcher = quota_fetcher or (lambda agy_bin: fetch_agy_usage(agy_bin))
 
         self._stop_event = threading.Event()
@@ -290,42 +293,6 @@ class CodingBotDaemon:
             providers=self._providers,
             cache_ttl_sec=30.0,
         )
-
-        self.weixin_bridge: WeixinBridge | None = None
-        if self.config.weixin is not None and self.config.weixin.enabled:
-            creds = load_weixin_credentials(self.config.weixin)
-            if creds is None:
-                logger.warning(
-                    "WeChat ClawBot is enabled in config but no credentials found; "
-                    "run `coding-bot weixin-login --config config.toml` first."
-                )
-            else:
-                wx_cache = WeixinStateCache(self.config.general.work_root / "weixin-state.json")
-                wx_client = WeixinILinkClient(
-                    base_url=creds.base_url,
-                    bot_token=creds.bot_token,
-                    channel_version=self.config.weixin.channel_version,
-                )
-                allowed_wx = self.config.weixin.allowed_user_ids or (
-                    (creds.user_id,) if creds.user_id else ()
-                )
-                wx_notifier = WeixinNotifier(
-                    wx_client,
-                    wx_cache,
-                    preferred_user_id=creds.user_id or (allowed_wx[0] if allowed_wx else ""),
-                    notify_on_finish=self.config.weixin.notify_on_finish,
-                )
-                if isinstance(self.notifier, NullNotifier):
-                    self.notifier = wx_notifier
-                else:
-                    self.notifier = CompositeNotifier([self.notifier, wx_notifier])
-                self.weixin_bridge = WeixinBridge(
-                    client=wx_client,
-                    state_cache=wx_cache,
-                    allowed_user_ids=allowed_wx,
-                    on_message=self.handle_weixin_message,
-                    poll_timeout_sec=self.config.weixin.poll_timeout_sec,
-                )
 
         self.inbox_watcher: InboxWatcher | None = None
         if self.config.inbox is not None and self.config.inbox.enabled:
@@ -2110,7 +2077,20 @@ class CodingBotDaemon:
         return None
 
     def handle_weixin_message(self, msg: WeixinMessage) -> str:
-        """Process an inbound personal WeChat ClawBot DM and return an immediate reply."""
+        """Backward-compatible wrapper routing WeChat DM into the unified channel handler."""
+        return self.handle_channel_message(
+            InboundMessage(
+                channel="weixin",
+                msg_id=msg.msg_id,
+                user_id=msg.from_user_id,
+                text=msg.text,
+                reply_context=msg.context_token,
+                raw=msg.raw,
+            )
+        )
+
+    def handle_channel_message(self, msg: InboundMessage) -> str:
+        """Process an inbound DM from any registered MessageChannel and return an immediate reply."""
         text = msg.text.strip()
         if not text:
             return ""
@@ -2137,15 +2117,15 @@ class CodingBotDaemon:
             chat_tip = ""
             if wx_cfg is not None and wx_cfg.chat_enabled:
                 chat_tip = (
-                    "\n7. new / 重置 — 清空微信自由对话上下文\n"
+                    "\n7. new / 重置 — 清空自由对话上下文\n"
                     "8. 直接发送自然语言 — 只读查询本地仓库/代码（仅限本人，不改文件）"
                 )
             return (
-                f"📖 {bot_name} 微信指令帮助\n"
+                f"📖 {bot_name} 指令帮助\n"
                 f"可用仓库：{repo_names}\n\n"
                 "1. status — 查看运行中与最近任务\n"
                 "2. board / 看板 [天数] — 查看任务看板、PR 合入状态与 CI/Review 卡点\n"
-                "3. inbox / 消息 [条数] — 查看最近精选 Gitea 提醒（评论/Review/CI）\n"
+                "3. inbox / 消息 [条数] — 查看最近精选提醒（评论/Review/CI）\n"
                 "4. usage — 查看今日 Token 与订阅余量\n"
                 "5. cancel [仓库] #<编号> — 取消任务\n"
                 "6. <仓库> #<编号> [mode] [说明] — 触发 Gitea/GitHub 任务"
@@ -2166,7 +2146,7 @@ class CodingBotDaemon:
             return format_inbox_history_text(rows, bot_name=bot_name)
 
         if head in ("new", "/new", "reset", "/reset", "重置", "新对话"):
-            return self._reset_weixin_chat_session(msg.from_user_id)
+            return self._reset_channel_chat_session(msg.channel, msg.user_id)
 
         if head in ("board", "/board", "看板"):
             days = 7
@@ -2236,7 +2216,7 @@ class CodingBotDaemon:
         if repo_cfg is None or len(tokens) < 2 or not tokens[1].lstrip("#").isdigit():
             wx_cfg = self.config.weixin
             if wx_cfg is not None and wx_cfg.chat_enabled:
-                return self._dispatch_weixin_chat(msg, text)
+                return self._dispatch_channel_chat(msg, text)
             repo_names = ", ".join(r.slug.rsplit("/", 1)[-1] for r in self.config.repos)
             return (
                 f"未识别指令。发 `help` 查看用法，或按 `<仓库> #<编号> <指令>` 发送"
@@ -2250,7 +2230,7 @@ class CodingBotDaemon:
         trigger = self.config.general.triggers[0]
         synthetic_body = f"{trigger} {rest}".strip()
         synthetic_comment = Comment(
-            id=f"wx-{msg.msg_id}",
+            id=f"{msg.channel}-{msg.msg_id}",
             author=provider_cfg.allowed_users[0],
             body=synthetic_body,
             created_at=utc_now_iso(),
@@ -2326,11 +2306,13 @@ class CodingBotDaemon:
             f"模型：{cmd.backend}/{cmd.model_id}"
         )
 
-    def _weixin_chat_kv_key(self, user_id: str) -> str:
-        return f"weixin_chat_session:{user_id}"
+    def _channel_chat_kv_key(self, channel: str, user_id: str) -> str:
+        if channel == "weixin":
+            return f"weixin_chat_session:{user_id}"
+        return f"channel_chat_session:{channel}:{user_id}"
 
-    def _reset_weixin_chat_session(self, user_id: str) -> str:
-        key = self._weixin_chat_kv_key(user_id)
+    def _reset_channel_chat_session(self, channel: str, user_id: str) -> str:
+        key = self._channel_chat_kv_key(channel, user_id)
         existing = self.store.get_kv(key)
         self.store.delete_kv(key)
         if existing and existing[0]:
@@ -2339,11 +2321,11 @@ class CodingBotDaemon:
             try:
                 self.cleaner._cleanup_cli_session(backend, existing[0])
             except Exception:
-                logger.debug("Ignored error cleaning old WeChat chat session %s", existing[0])
+                logger.debug("Ignored error cleaning old channel chat session %s", existing[0])
             return "🧹 已开启新对话，旧上下文已清空。"
         return "🧹 当前已是全新对话。"
 
-    def _dispatch_weixin_chat(self, msg: WeixinMessage, text: str) -> str:
+    def _dispatch_channel_chat(self, msg: InboundMessage, text: str) -> str:
         wx_cfg = self.config.weixin
         assert wx_cfg is not None
         budget_err = self._check_daily_budget()
@@ -2358,22 +2340,22 @@ class CodingBotDaemon:
         ) and not (agent_cfg is not None and (agent_cfg.api_key_env or agent_cfg.api_key_keychain)):
             return "⚠️ 为符合厂商订阅政策，微信自由对话模式不支持绑定 Claude 订阅，请使用 agy 或按量 API Key 后端。"
         if backend not in self._runners:
-            return f"❌ 微信自由对话后端 `{backend}` 未在 config.toml 的 [agents] 中配置。"
+            return f"❌ 自由对话后端 `{backend}` 未在 config.toml 的 [agents] 中配置。"
 
         if self._executor is None:
-            return self._execute_weixin_chat(msg, text, push_via_bridge=False)
+            return self._execute_channel_chat(msg, text, push_via_channel=False)
 
-        fut = self._executor.submit(self._execute_weixin_chat_bg, msg, text)
+        fut = self._executor.submit(self._execute_channel_chat_bg, msg, text)
         with self._futures_lock:
             self._pending_futures.add(fut)
         fut.add_done_callback(self._on_future_done)
         return "💭 收到，正在查询（只读模式），完成后直接回复你..."
 
-    def _execute_weixin_chat_bg(self, msg: WeixinMessage, text: str) -> None:
-        self._execute_weixin_chat(msg, text, push_via_bridge=True)
+    def _execute_channel_chat_bg(self, msg: InboundMessage, text: str) -> None:
+        self._execute_channel_chat(msg, text, push_via_channel=True)
 
-    def _execute_weixin_chat(
-        self, msg: WeixinMessage, text: str, *, push_via_bridge: bool
+    def _execute_channel_chat(
+        self, msg: InboundMessage, text: str, *, push_via_channel: bool
     ) -> str:
         wx_cfg = self.config.weixin
         assert wx_cfg is not None
@@ -2385,9 +2367,9 @@ class CodingBotDaemon:
         effort = wx_cfg.chat_effort or "medium"
         bot_name = self.config.general.bot_name
 
-        chat_lock = self._get_weixin_chat_lock(msg.from_user_id)
+        chat_lock = self._get_weixin_chat_lock(f"{msg.channel}:{msg.user_id}")
         with chat_lock:
-            kv_key = self._weixin_chat_kv_key(msg.from_user_id)
+            kv_key = self._channel_chat_kv_key(msg.channel, msg.user_id)
             resume_sid = ""
             saved = self.store.get_kv(kv_key)
             if saved is not None:
@@ -2412,7 +2394,7 @@ class CodingBotDaemon:
                         try:
                             self.cleaner._cleanup_cli_session(backend, old_sid)
                         except Exception:
-                            logger.debug("Ignored error cleaning expired WeChat chat session %s", old_sid)
+                            logger.debug("Ignored error cleaning expired channel chat session %s", old_sid)
                 else:
                     resume_sid = old_sid
 
@@ -2426,12 +2408,12 @@ class CodingBotDaemon:
             else:
                 ws_catalog = format_workspace_catalog(workspace_repos, write_mode=False)
                 prompt_parts = [
-                    f"You are {bot_name}, assisting your owner directly over personal WeChat DM.",
+                    f"You are {bot_name}, assisting your owner directly over IM DM ({msg.channel}).",
                     "Hard constraints:",
                     "- You are running in STRICT READ-ONLY sandbox mode. NEVER create, edit, delete, stage, or commit files.",
-                    "- Keep responses concise, structured, and easy to read on a mobile WeChat screen.",
+                    "- Keep responses concise, structured, and easy to read on a mobile screen.",
                     "- Reply in the same language as the user (default Simplified Chinese).",
-                    "- If the user asks for code edits or opening a PR, explain briefly that WeChat direct chat is read-only and give the exact `<repo> #<issue> fix ...` command they can send.",
+                    "- If the user asks for code edits or opening a PR, explain briefly that direct chat is read-only and give the exact `<repo> #<issue> fix ...` command they can send.",
                 ]
                 if ws_catalog:
                     prompt_parts.append("\n" + ws_catalog)
@@ -2444,7 +2426,7 @@ class CodingBotDaemon:
                     job_id=job_id,
                     repo_key="weixin:chat",
                     issue_number=0,
-                    comment_id=f"wx-{msg.msg_id}",
+                    comment_id=f"{msg.channel}-{msg.msg_id}",
                     mode="ask",
                     backend=backend,
                     model_id=model_id,
@@ -2495,34 +2477,42 @@ class CodingBotDaemon:
                     )
                     reply = f"❌ 查询失败：{res.error_message[:300]}"
             except Exception as exc:
-                logger.exception("WeChat natural-language chat %s failed: %s", job_id, exc)
+                logger.exception("Channel natural-language chat %s failed: %s", job_id, exc)
                 self.store.update_task(job_id, status="failed", error=str(exc))
                 reply = f"❌ 查询异常：{str(exc)[:300]}"
 
-            if push_via_bridge and self.weixin_bridge is not None:
-                self.weixin_bridge.send_reply(msg.from_user_id, reply, msg.context_token)
+            if push_via_channel:
+                ch = self._channels_by_name.get(msg.channel)
+                if ch is not None:
+                    ch.send_reply(msg.user_id, reply, msg.reply_context)
             return reply
 
     def stop(self) -> None:
-        """Stop polling, WeChat bridge, worker pool, and store."""
+        """Stop polling, messaging channels, worker pool, and store."""
         self._stop_event.set()
-        if self.weixin_bridge is not None:
-            self.weixin_bridge.stop()
+        for ch in self.channels:
+            try:
+                ch.stop()
+            except Exception as exc:
+                logger.warning("Failed to stop channel '%s': %s", ch.name, exc)
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=False)
             self._executor = None
         self.store.close()
 
     def run_forever(self) -> None:
-        """Run the 24/7 polling loop, WeChat bridge, periodic quota checks, and lifecycle GC."""
+        """Run the 24/7 polling loop, messaging channels, periodic quota checks, and lifecycle GC."""
         logger.info(
             "coding-bot started watching %d repo(s) (max_concurrent_jobs=%d, max_write=%d)",
             len(self.config.repos),
             self.config.general.max_concurrent_jobs,
             self.config.general.max_concurrent_write_jobs,
         )
-        if self.weixin_bridge is not None:
-            self.weixin_bridge.start()
+        for ch in self.channels:
+            try:
+                ch.start(self.handle_channel_message)
+            except Exception as exc:
+                logger.warning("Failed to start channel '%s': %s", ch.name, exc)
         try:
             self.cleaner.cleanup_startup_orphans()
         except Exception as exc:
