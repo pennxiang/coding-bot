@@ -21,7 +21,12 @@ from coding_bot.notifier import NullNotifier, ProgressSnapshot, create_notifier
 from coding_bot.parser import CommandParseError, parse_comment
 from coding_bot.providers import create_provider
 from coding_bot.quota import fetch_agy_usage, format_quota_markdown
-from coding_bot.sessions import dispatch_session_command, register_session_subcommands
+from coding_bot.sessions import (
+    configure_install_git_hook_parser,
+    dispatch_session_command,
+    load_hook_config,
+    register_session_subcommands,
+)
 from coding_bot.store import StateStore
 from coding_bot.weixin import (
     WeixinCredentials,
@@ -245,6 +250,17 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         except ConfigError as exc:
             print(f"notifications[welink]: FAILED ({exc})")
             ok = False
+
+    hook_cfg = load_hook_config()
+    if hook_cfg is not None:
+        target_desc = (
+            f"local:{hook_cfg.central_db_path}"
+            if hook_cfg.is_local_central
+            else f"ssh:{hook_cfg.bot_ssh_target}"
+        )
+        print(
+            f"session-hook: OK (host_id={hook_cfg.host_id}, mode={hook_cfg.report_mode} -> {target_desc})"
+        )
 
     return 0 if ok else 1
 
@@ -766,6 +782,75 @@ def _cmd_render_plist(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_install_service(args: argparse.Namespace) -> int:
+    """Render a cross-platform background service manifest (launchd / systemd / Windows)."""
+    plat = (args.platform or "auto").strip().lower()
+    if plat == "auto":
+        if sys.platform == "darwin":
+            plat = "macos"
+        elif sys.platform == "win32":
+            plat = "windows"
+        else:
+            plat = "linux"
+
+    if plat == "macos":
+        return _cmd_render_plist(args)
+
+    cfg_path = Path(args.config).expanduser().resolve()
+    cfg = load_config(cfg_path)
+    workdir = Path(__file__).resolve().parent.parent
+    python_bin = sys.executable
+
+    if plat == "linux":
+        unit = (
+            "[Unit]\n"
+            "Description=coding-bot 24/7 Git Coding Agent Daemon\n"
+            "After=network-online.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"WorkingDirectory={workdir}\n"
+            f"ExecStart={python_bin} -u -m coding_bot run --config {cfg_path}\n"
+            "Restart=always\n"
+            "RestartSec=5\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        )
+        if args.output:
+            out_path = Path(args.output).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(unit, encoding="utf-8")
+            print(f"Wrote systemd user service to {out_path}")
+        else:
+            print(unit)
+        return 0
+
+    if plat == "windows":
+        logs_dir = cfg.general.work_root / "logs"
+        ps_script = (
+            "# Register coding-bot as a Windows Scheduled Task (runs at logon)\n"
+            f"$Action = New-ScheduledTaskAction -Execute '{python_bin}' "
+            f"-Argument '-u -m coding_bot run --config \"{cfg_path}\"' "
+            f"-WorkingDirectory '{workdir}'\n"
+            "$Trigger = New-ScheduledTaskTrigger -AtLogOn\n"
+            "$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries "
+            "-DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)\n"
+            f"Register-ScheduledTask -TaskName '{args.label}' -Action $Action "
+            "-Trigger $Trigger -Settings $Settings -Force\n"
+            f"# Logs directory: {logs_dir}\n"
+        )
+        if args.output:
+            out_path = Path(args.output).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(ps_script, encoding="utf-8")
+            print(f"Wrote Windows Scheduled Task script to {out_path}")
+        else:
+            print(ps_script)
+        return 0
+
+    print(f"Error: unsupported platform '{plat}'", file=sys.stderr)
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coding-bot", description="24/7 personal Git coding agent daemon"
@@ -812,7 +897,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--defaults", action="store_true", help="Write defaults without prompting")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing config file")
 
-    p_plist = sub.add_parser("render-plist", help="Generate a macOS launchd LaunchAgent plist")
+    p_install = sub.add_parser(
+        "install",
+        help="Install Git session tracking hooks or background daemon service manifests",
+    )
+    install_sub = p_install.add_subparsers(dest="install_command", required=True)
+    configure_install_git_hook_parser(
+        install_sub.add_parser(
+            "git-hook",
+            help="Install global chained pre-push hook (supports local & remote SSH modes)",
+        )
+    )
+    p_svc = install_sub.add_parser(
+        "service",
+        help="Generate a background service manifest (macOS launchd / Linux systemd / Windows)",
+    )
+    p_svc.add_argument("--config", default="config.toml", help="Path to config.toml")
+    p_svc.add_argument(
+        "--platform",
+        default="auto",
+        choices=["auto", "macos", "linux", "windows"],
+        help="Target OS service manager (default: auto-detect)",
+    )
+    p_svc.add_argument("--label", default="com.user.coding-bot", help="Service/task name label")
+    p_svc.add_argument("--output", default="", help="Optional output file path (stdout if omitted)")
+
+    p_plist = sub.add_parser("render-plist", help="Alias for `coding-bot install service --platform macos`")
     p_plist.add_argument("--config", default="config.toml", help="Path to config.toml")
     p_plist.add_argument("--label", default="com.user.coding-bot", help="launchd service label")
     p_plist.add_argument("--output", default="", help="Optional output .plist path (stdout if omitted)")
@@ -852,7 +962,11 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_init(args)
         if args.command == "render-plist":
             return _cmd_render_plist(args)
-        if args.command in ("session", "attach"):
+        if args.command == "install":
+            if args.install_command == "service":
+                return _cmd_install_service(args)
+            return dispatch_session_command(args)
+        if args.command in ("session", "sessions", "attach"):
             return dispatch_session_command(args)
         return 2
     except (ConfigError, CommandParseError) as exc:

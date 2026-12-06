@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 300" width="960" height="300">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#161b22"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#58a6ff"/>
+      <stop offset="100%" stop-color="#a371f7"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
+    </marker>
+  </defs>
+  <rect width="960" height="300" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
+  <text x="480" y="34" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif" font-size="16" font-weight="700">coding-bot · Watch PRs, Not Terminal Sessions (Zero Dependencies)</text>
+
+  <!-- Box 1: Dev Machines -->
+  <rect x="28" y="64" width="205" height="170" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="28" y="64" width="205" height="28" rx="10" fill="#1f2937"/>
+  <text x="130" y="83" text-anchor="middle" fill="#79c0ff" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="700">1. Any Dev Machine</text>
+  <text x="44" y="114" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11">• macOS / Linux / Windows</text>
+  <text x="44" y="136" fill="#c9d1d9" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11">• claude / agy / codex / IDE</text>
+  <text x="44" y="158" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11">git push → pre-push hook</text>
+  <rect x="42" y="172" width="176" height="46" rx="6" fill="#0d1117" stroke="#238636" stroke-width="1"/>
+  <text x="130" y="191" text-anchor="middle" fill="#3fb950" font-family="ui-monospace, monospace" font-size="10.5">Local-First SQLite Backup</text>
+  <text x="130" y="208" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">+ idempotent SSH sync</text>
+
+  <!-- Box 2: Central Daemon -->
+  <rect x="275" y="54" width="390" height="190" rx="12" fill="#161b22" stroke="url(#accent)" stroke-width="2"/>
+  <text x="470" y="80" text-anchor="middle" fill="#e6edf3" font-family="ui-sans-serif, sans-serif" font-size="13.5" font-weight="700">2. coding-bot Daemon (Central Hub · SQLite WAL)</text>
+  <rect x="292" y="94" width="172" height="62" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="378" y="114" text-anchor="middle" fill="#79c0ff" font-family="ui-sans-serif, sans-serif" font-size="11.5" font-weight="600">Forge &amp; Trigger Engine</text>
+  <text x="378" y="132" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">Gitea + GitHub polling</text>
+  <text x="378" y="147" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">Worktree sandbox &amp; GC</text>
+
+  <rect x="476" y="94" width="172" height="62" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="562" y="114" text-anchor="middle" fill="#d2a8ff" font-family="ui-sans-serif, sans-serif" font-size="11.5" font-weight="600">Inbox &amp; Session Ledger</text>
+  <text x="562" y="132" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">PR ↔ Branch ↔ Session</text>
+  <text x="562" y="147" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">CI fail / Review alerts</text>
+
+  <rect x="292" y="168" width="356" height="60" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="470" y="188" text-anchor="middle" fill="#ffa657" font-family="ui-sans-serif, sans-serif" font-size="11.5" font-weight="600">Pluggable Runners &amp; Channels</text>
+  <text x="470" y="206" text-anchor="middle" fill="#c9d1d9" font-family="ui-monospace, monospace" font-size="10">CLI (agy/claude/codex) · HTTP API (openai/anthropic) · Custom</text>
+  <text x="470" y="221" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">WeChat ClawBot · WeLink · Telegram · Webhook</text>
+
+  <!-- Box 3: Action & Resume -->
+  <rect x="707" y="64" width="225" height="170" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="707" y="64" width="225" height="28" rx="10" fill="#1f2937"/>
+  <text x="819" y="83" text-anchor="middle" fill="#3fb950" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="700">3. Instant Recovery</text>
+  <text x="722" y="114" fill="#f85149" font-family="ui-monospace, monospace" font-size="11">❌ CI Failed · repo#123</text>
+  <text x="722" y="135" fill="#c9d1d9" font-family="ui-monospace, monospace" font-size="10.5">Origin: laptop · claude-cli</text>
+  <text x="722" y="155" fill="#79c0ff" font-family="ui-monospace, monospace" font-size="10.5">$ coding-bot attach repo#123</text>
+  <rect x="721" y="172" width="197" height="46" rx="6" fill="#0d1117" stroke="#388bfd" stroke-width="1"/>
+  <text x="819" y="191" text-anchor="middle" fill="#79c0ff" font-family="ui-monospace, monospace" font-size="10.5">Isolated Worktree or ssh -t</text>
+  <text x="819" y="208" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="10">--resume without clobbering PR B</text>
+
+  <!-- Arrows -->
+  <line x1="233" y1="148" x2="270" y2="148" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="665" y1="148" x2="702" y2="148" stroke="#3fb950" stroke-width="2" marker-end="url(#arrowGreen)"/>
+
+  <!-- Footer Strip -->
+  <text x="480" y="276" text-anchor="middle" fill="#8b949e" font-family="ui-monospace, monospace" font-size="11">Zero remote PR metadata leakage · Zero LLM cost for tracking/inbox · Active keepalive &amp; daily quota circuit breaker</text>
+</svg>

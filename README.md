@@ -1,169 +1,147 @@
 # coding-bot
 
-English | [简体中文](README.zh-CN.md)
+<div align="center">
+  <b>Watch PRs, not terminal sessions — a zero-dependency 24/7 Git coding agent daemon with high-signal IM alerts &amp; cross-machine session resume</b><br /><br />
+  <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11%2B-3776ab?logo=python&logoColor=white" />
+  <img alt="Zero Dependencies" src="https://img.shields.io/badge/Dependencies-Zero%20(stdlib)-238636" />
+  <img alt="Platforms" src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-58a6ff" />
+  <img alt="SQLite WAL" src="https://img.shields.io/badge/Storage-SQLite%20WAL-003B57?logo=sqlite&logoColor=white" />
+  <img alt="Forges" src="https://img.shields.io/badge/Forges-GitHub%20%7C%20Gitea-a371f7" />
+</div>
 
-A personal 24/7 Git coding agent daemon built with **zero external Python dependencies** (Python 3.11+).
+<div align="center">
+  <br />
+  🌏 <a href="./README.zh-CN.md">简体中文</a> · <a href="./README.md"><b>English</b></a>
+</div>
 
-`coding-bot` bridges **Git forges** (Gitea & GitHub), **AI coding agents** (headless CLIs & direct HTTP API runners), **messaging channels** (WeChat, WeLink, Telegram, Webhook), and a **PR-to-Session ledger** so you can shift your attention from babysitting terminal sessions to watching PRs.
+<br />
+
+<div align="center">
+  <img alt="coding-bot workflow" src="./docs/assets/hero-flow.svg" width="100%" />
+</div>
 
 ---
 
-## Architecture Overview
+## ✨ Features
+
+| | |
+|---|---|
+| **🔔 High-Signal Forge Inbox &amp; Unified IM Channels**<br/>Cuts through GitHub/Gitea noise to push only what matters to you (CI failures, review decisions + inline diff comments, `@mentions`) to **WeChat ClawBot** (with offline pending-push auto-flush), **Huawei WeLink**, **Telegram**, or **Webhook** — **zero tokens**.<br/><br/><img alt="High-Signal Inbox Alert" src="./docs/assets/feature-inbox.svg" /> | **🧭 PR-to-Session Ledger &amp; Safe Cross-Machine Attach**<br/>A universal chained Git `pre-push` hook records every push into a Local-First SQLite WAL backup and syncs to your central `coding-bot` host. Run `coding-bot attach repo#128` to resume in an **isolated worktree** (never clobbering PR B) or hop via `ssh -t` — **zero tokens**.<br/><br/><img alt="PR-to-Session Worktree Attach" src="./docs/assets/feature-session.svg" /> |
+| **📋 Live Task Board &amp; Autonomous Worktree Execution**<br/>Aggregates SQLite history with live PR merge status, merge conflicts, CI checks, and review blockers (`coding-bot board` or WeChat `看板`). Dispatches `ask` / `review deep` / `debug` / `plan` / `fix` / `dev` in detached git worktrees with `.patch` failure backups &amp; automatic GC.<br/><br/><img alt="Live Task Board" src="./docs/assets/feature-board.svg" /> | **🔌 Dual-Mode Runners &amp; Three Plugin Registries**<br/>Drives official headless CLIs (`agy`, `claude`, `codex`) and zero-dependency HTTP API runners (`openai_api`, `anthropic_api`), with active-keepalive timeouts (`timeout_sec = 0` + `idle_timeout_sec`), 429 cooldown `--resume`, and clean plugin hooks.<br/><br/><img alt="Extensible Plugin Architecture" src="./docs/assets/feature-runners.svg" /> |
+
+**Also**: 🛡️ strict single-user `allowed_users` whitelist · ⚡ ~47 MB RSS / 0% idle CPU · 🔒 zero remote PR/commit metadata leakage · 🔁 cross-repo `workspace_roots` discovery &amp; linked Draft PRs
+
+---
+
+## 📦 Quick Start
+
+### 1. Install &amp; Configure (`Python 3.11+`, zero third-party deps)
+
+```bash
+git clone https://github.com/pennxiang/coding-bot.git
+cd coding-bot
+pip install --no-deps -e .
+
+coding-bot init --output config.toml
+coding-bot doctor --config config.toml
+coding-bot run --config config.toml
+```
+
+### 2. Enable PR-to-Session Tracking (`coding-bot install git-hook`)
+
+Covers every topology—**Local Host**, **Non-Bot Laptop**, **Remote Linux**, and **Windows**:
+
+```bash
+# Scenario A: Local Host == Bot Host (single machine or central daemon host)
+coding-bot install git-hook --label bot-server
+
+# Scenario B: Non-Bot Dev Machine (MacBook / Linux / Windows) reporting to bot-server
+# (auto-infers --mode ssh, verifies bidirectional SSH before writing)
+coding-bot install git-hook --bot-host bot-server --label dev-laptop
+
+# Scenario C: Remote Linux box whose SSH alias differs from its display label
+coding-bot install git-hook --bot-host bot-server --label dev-linux --ssh-target dev@10.0.0.8
+
+# Scenario D: Interactive guided prompt (no flags to remember)
+coding-bot install git-hook
+```
+
+Then inspect or resume anytime:
+
+```bash
+coding-bot sessions                       # List tracked PR/branch sessions
+coding-bot attach demo-repo#128           # Isolated worktree resume or ssh -t hop
+coding-bot attach demo-repo#128 --list    # Inspect multiple Agent sessions on one PR
+```
+
+<details>
+<summary><b>🤖 Let your AI coding agent install &amp; set it up for you</b></summary>
+
+Paste this prompt into Claude Code, Antigravity (`agy`), or Codex:
 
 ```text
-  GitHub / Gitea (PRs, Issues, Reviews, CI)        Dev Machines (pre-push hook)
-                 │                                              │
-                 ▼                                              ▼
-      ┌──────────────────────────────────────────────────────────────┐
-      │                    coding-bot daemon (SQLite WAL)            │
-      │  • Comment Trigger Engine   • High-Signal Forge Inbox        │
-      │  • Isolated Git Worktrees   • PR-to-Session Ledger & Sync    │
-      │  • Per-Issue Concurrency    • Lifecycle GC & Quota Guard     │
-      └──────────────┬───────────────────────────────┬───────────────┘
-                     │                               │
-                     ▼                               ▼
-     Pluggable Agent Runners                 Pluggable Channels
-     • Headless CLIs: agy / claude / codex   • WeChat ClawBot (bidirectional + offline queue)
-     • HTTP API: openai_api / anthropic_api  • WeLink Group Robot / Telegram / Webhook
-     • Custom: register_runner_type()        • Custom: register_channel_type()
+Set up coding-bot on this machine:
+1. Verify Python >= 3.11 and git are installed, then run `pip install --no-deps -e .` in this repo.
+2. Run `coding-bot check-config --config config.toml` and `coding-bot doctor --config config.toml` (or guide me through `coding-bot init` if config.toml does not exist).
+3. Ask me whether this machine is the central coding-bot host or a dev machine reporting to a remote --bot-host, then run `coding-bot install git-hook` accordingly.
+4. Check docs/getting-started.md if any platform-specific step fails.
 ```
+
+</details>
+
+<details>
+<summary><b>⚡ Command &amp; Trigger Quick Reference</b></summary>
+
+**Git Issue / PR Comments** (`<trigger> [backend] [model] [effort] [yolo|safe] [mode] [instructions]`):
+- `@coding-bot review deep` — 4-lens parallel specialist review + verifier pass
+- `@coding-bot codex high fix Fix the race condition` — write-mode fix in isolated worktree
+- `@coding-bot dev Implement the plan above` — opens a Draft PR following repo PR template
+- `@coding-bot resume [job_id] Continue tests` — resume prior bot session
+- Zero-token controls: `@coding-bot status`, `@coding-bot usage`, `@coding-bot cancel`, `@coding-bot help`
+
+**WeChat ClawBot DM Commands**:
+- `status` · `board` / `看板` · `inbox` / `消息` · `sessions` / `会话` · `usage` · `cancel` · `<repo> #<num> [mode] ...` · `new` / `重置`
+
+See the complete command handbook in [docs/commands.md](./docs/commands.md).
+
+</details>
+
+<details>
+<summary><b>🖥️ Platform Support Matrix (macOS / Linux / Windows)</b></summary>
+
+| Platform | Daemon (`run`) | Git `pre-push` Hook | Background Service (`install service`) | Notes |
+| :--- | :---: | :---: | :--- | :--- |
+| **macOS** | ✅ Full | ✅ Full | `launchd` plist | Native Keychain + `tmux` supported |
+| **Linux** | ✅ Full | ✅ Full | `systemd --user` | Ideal for 24/7 headless server |
+| **Windows (WSL2)** | ✅ Full | ✅ Full | `systemd --user` | Recommended for 24/7 daemon on Windows |
+| **Windows (Native)** | ✅ Supported | ✅ Git Bash | PowerShell Scheduled Task | Uses `CREATE_NEW_PROCESS_GROUP` + `taskkill /T /F`; requires Git for Windows &amp; OpenSSH |
+
+Full instructions in [docs/getting-started.md](./docs/getting-started.md).
+
+</details>
+
+<details>
+<summary><b>❓ FAQ &amp; Troubleshooting</b></summary>
+
+| Symptom | Cause &amp; Fix |
+| :--- | :--- |
+| `install git-hook` fails with SSH error | Distributed mode verifies **forward + reverse SSH** before writing anything. Configure passwordless SSH aliases in `~/.ssh/config`, ensure `pip install --no-deps -e .` was run on the central host, or pass `--allow-one-way` for push-only mode. |
+| WeChat push rejected (`ret=-2`) | Tencent iLink `context_token` expired while idle. Missed high-signal alerts are automatically saved to `pending_pushes` and flushed on your next WeChat DM; configure `[notifications.welink]` or `[notifications.webhook]` for guaranteed push fallback. |
+| Long `dev` / `fix` task timed out | Timeout terminates the entire process group, saves a `.patch` backup, records `session_id`, and notifies you so you can `@coding-bot resume <job_id>`. Set `timeout_sec = 0` in `[general.mode_defaults.<mode>]` to use active-keepalive (`idle_timeout_sec`) + `max_daily_tokens` instead of a hard clock limit. |
+| Will `attach` overwrite my active PR B branch? | Never. If your main directory is on another branch or has uncommitted changes, `coding-bot attach` creates an isolated worktree under `~/.coding-bot/attach-worktrees/` (and forks Claude JSONL) without touching your working tree. |
+
+</details>
 
 ---
 
-## Key Capabilities
+## 📚 Documentation
 
-### 1. Git Forge Automation (Gitea & GitHub)
-- **Strict security whitelist**: Only comments from `allowed_users` matching configurable `triggers` (e.g. `@coding-bot`) can dispatch tasks.
-- **Full GitHub & Gitea support**: Works with GitHub (`gh auth token` / PAT / GitHub Enterprise) and Gitea (including older versions via REST API v1, subpath URLs like `/gitea`, and `tea` CLI login).
-- **Local repo reuse & cross-repo workspace**: Reuses existing local clones (`local_path`) with isolated detached `git worktree` sandboxes—zero duplicate bare clones and zero working-tree pollution. Auto-discovers sibling repositories under `workspace_roots` for cross-repo analysis and linked Draft PRs.
-- **Safe permission tiers**: Read-only modes (`ask`, `review`, `debug`, `plan`) default to sandboxed execution; explicit write modes (`fix`, `dev`) guard `protected_branches`, back up uncommitted `.patch` diffs on failure, and support declarative `post_push_cmd` / `post_push_comment` hooks.
-- **Per-issue concurrency & resilience**: Parallel execution across different PRs/Issues with per-issue serialization, real-time streaming logs, 429 rate-limit global cooldown with automatic `--resume`, idle stall detection, and Issue/PR-close lifecycle GC.
-
-### 2. Dual-Mode Agent Backends & Extensibility
-- **Official headless CLIs**: `agy`, `claude`, and `codex` (with optional `api_key_env` / `api_key_keychain` / `base_url` / custom `env` injection).
-- **Zero-dependency HTTP API runners**: Built-in `type = "openai_api"` (OpenAI, DeepSeek, Qwen, OpenRouter, LiteLLM, vLLM, etc.) and `type = "anthropic_api"` with sandboxed read/write tools, local session resume, and token accounting.
-- **Expert-grounded prompt suite**: Built-in mode & multi-lens `review deep` prompts (overridable via `prompts_dir` without modifying source code).
-
-### 3. Unified Messaging Channels & High-Signal Forge Inbox (Zero Tokens)
-- **High-Signal Forge Inbox Watcher (`[inbox]`)**: Cuts through noisy GitHub/Gitea notifications and pushes only events relevant to you (your PRs/Issues, assigned items, review requests, bot-touched items, and `@mentions`):
-  - Aggregates PR review decisions + inline diff comments into one card.
-  - Pushes CI failures immediately (Commit Status, GitHub Check Runs, CI bot comments) and debounces all-pass CI summaries.
-  - Supports optional cross-repo GitHub `/notifications` polling.
-- **Unified bidirectional channel layer (`coding_bot/channels/`)**:
-  - **WeChat ClawBot (`[weixin]`)**: Pure stdlib Tencent iLink Bot client with QR login (`coding-bot weixin-login`), bidirectional DM commands (`status`, `board`, `inbox`, `sessions`, `usage`, `cancel`, `<repo> #<num> ...`), read-only natural-language chat, and a persistent **offline pending-push queue** that auto-flushes missed alerts whenever your next DM refreshes `context_token`.
-  - **Huawei WeLink (`[notifications.welink]`)**: Native Group Robot webhook push with auto-chunking and token-redacted diagnostics.
-  - **Telegram (`[notifications.telegram]`)**: Live in-place status cards (`editMessageText`) and alerts.
-  - **Generic Webhook (`[notifications.webhook]`)**: Structured JSON events for WeCom, Feishu, Slack, Bark, or custom relays.
-- **Built-in Task Board (`coding-bot board`)**: Aggregates SQLite task history with live PR state (`open`/`merged`/`closed`), merge conflicts, CI status, and review decisions to pinpoint blockers.
-
-### 4. PR-to-Session Ledger & Worktree-Safe Cross-Machine Attach (Zero Tokens)
-Stop keeping dozens of terminal tabs open after opening a PR. Push, forget, and jump back only when CI fails or a reviewer comments:
-- **Universal chained Git `pre-push` hook (`coding-bot session install-hook`)**: Automatically records `(repo_slug, branch, host_id, ssh_target, client_id, session_id, session_name, cwd)` into a Local-First SQLite WAL backup (`~/.coding-bot/local-sessions.db`) and idempotently syncs to the central `coding-bot` machine (`state.db`), while preserving any repo-local `.git/hooks/pre-push` hook.
-- **Automatic PR binding & alert enrichment**: When `InboxWatcher` polls open PRs, it backfills `pr_number` / `pr_title` / `pr_url` onto tracked branches and attaches origin session metadata + a `coding-bot attach <repo>#<pr>` hint directly onto CI failure and review alerts.
-- **Pluggable `SessionAdapter`s**: Built-in support for `claude-cli`, `claude-ide`, `agy-cli`, `agy-ide`, `codex-cli`, and generic IDE/manual fallback (`cursor-ide`, `vscode-ide`, `manual`) with readable `session_name` extraction.
-- **Worktree-safe local & SSH cross-machine resume**: If your main repo directory has already moved on to another branch or has uncommitted work, `coding-bot attach` automatically creates an isolated worktree under `~/.coding-bot/attach-worktrees/` (and projects Claude JSONL + `--fork-session`), or hops via `ssh -t` when the PR was pushed from another machine.
+- **[Getting Started &amp; Cross-Platform Setup](./docs/getting-started.md)** — macOS, Linux, Windows (WSL2 &amp; Native), and `coding-bot install service`
+- **[Complete Command Reference](./docs/commands.md)** — CLI subcommands, Git comment triggers, and IM commands
+- **[Configuration &amp; Safeguards](./docs/configuration.md)** — Timeout architecture (`timeout_sec`, `idle_timeout_sec`, `timeout_sec = 0`), concurrency, 429 cooldown, quotas, and channels
+- **[PR-to-Session Tracking &amp; Attach](./docs/session-tracking.md)** — Local Host / Non-Bot Host / Remote Linux / Windows topologies, offline backup sync, and adapter matrix
+- **[Architecture &amp; Plugin Extensibility](./docs/architecture.md)** — `register_runner_type()`, `register_channel_type()`, `register_session_adapter()`, and SQLite WAL
 
 ---
 
-## Quick Start
-
-### 1. Prerequisites
-- Python 3.11+ (zero `pip install` needed)
-- `git`
-- At least one agent backend: an installed CLI (`agy`, `claude`, `codex`) **or** an HTTP API key (`openai_api` / `anthropic_api`)
-
-### 2. Generate & Validate Configuration
-```bash
-# Interactive setup (or copy config.example.toml to config.toml)
-python3 -m coding_bot init --output config.toml
-
-# Validate syntax, credentials, binaries, and local repositories
-python3 -m coding_bot check-config --config config.toml
-python3 -m coding_bot doctor --config config.toml
-```
-
-### 3. Test Locally
-```bash
-python3 -m coding_bot -v poll-once --config config.toml
-python3 -m coding_bot board --config config.toml
-python3 -m coding_bot inbox --config config.toml --poll
-python3 -m coding_bot test-notify --config config.toml
-```
-
-### 4. Run 24/7
-```bash
-# Option A: macOS launchd (boot auto-start)
-mkdir -p ~/.coding-bot/logs
-python3 -m coding_bot render-plist --config config.toml \
-  --output ~/Library/LaunchAgents/com.user.coding-bot.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.user.coding-bot.plist
-
-# Option B: Detached tmux auto-restart loop (great for headless SSH servers)
-tmux new-session -d -s coding-bot zsh deploy/run-forever.sh
-```
-
----
-
-## Trigger Syntax & Commands
-
-### Git Issue / PR Comment Triggers
-```text
-<trigger> [backend] [model] [effort] [yolo|safe] [mode] [additional instructions...]
-```
-
-Examples (with `triggers = ["@coding-bot"]`):
-- `@coding-bot agy neon high review`
-- `@coding-bot review deep` (4-lens parallel specialist review + independent verifier pass)
-- `@coding-bot review security perf`
-- `@coding-bot codex high fix Fix the race condition in session sync`
-- `@coding-bot claude opus max plan Propose an implementation plan`
-- `@coding-bot debug Why does reconnect panic under load?`
-- `@coding-bot dev Implement the plan above` (creates a Draft PR following repo PR template)
-- `@coding-bot resume [job_id] Continue fixing the remaining tests`
-- `@coding-bot What changed in this PR?` (defaults to read-only `ask` mode)
-- Zero-token control commands: `@coding-bot status`, `@coding-bot usage`, `@coding-bot cancel`, `@coding-bot help`
-
-### PR-to-Session Hook & Cross-Machine Attach
-```bash
-# 1. On the machine running coding-bot (single-machine or central hub):
-python3 -m coding_bot session install-hook --label bot-server --ssh-target bot-server --mode local
-
-# 2. On another dev machine (verifies bidirectional SSH before installing):
-python3 -m coding_bot session install-hook --label dev-laptop --ssh-target dev-laptop --mode ssh --bot-host bot-server
-
-# 3. Inspect ledger / sync offline backup / resume a PR's origin session:
-python3 -m coding_bot session list
-python3 -m coding_bot session sync
-python3 -m coding_bot attach my-repo#123             # local isolated worktree or ssh -t hop
-python3 -m coding_bot attach my-repo#123 --list      # list all historical sessions on this PR
-python3 -m coding_bot attach my-repo#123 --dry-run   # preview resolved directory & command
-```
-
-### Bidirectional IM Commands (WeChat ClawBot)
-Send a DM to your bound ClawBot:
-- `status` — Active & recent jobs + daily token usage
-- `board` / `看板` `[days]` — Live PR state, CI & review blockers
-- `inbox` / `消息` `[limit]` — Recent high-signal alerts
-- `sessions` / `会话` `[limit]` — Tracked PR/branch session ledger
-- `usage` — Daily token usage & subscription quota
-- `cancel [repo] #<num>` — Cancel an active job
-- `<repo> #<num> [mode] [instructions]` — Dispatch a Git forge task from your phone
-- `new` / `重置` — Reset read-only natural-language chat context
-
----
-
-## Extensibility & Plugin Hooks
-
-`coding-bot` keeps its core decoupled via three lightweight registries:
-- **Agent runners** (`coding_bot/runners/`): `register_runner_type("my_harness", factory)`
-- **Messaging channels** (`coding_bot/channels/`): `register_channel_type("my_im", factory)` / `unregister_channel_type(name)`
-- **Session adapters** (`coding_bot/sessions/adapters/`): `register_session_adapter(MyAdapter())`
-- **Custom prompts**: Set `prompts_dir = "~/.coding-bot/prompts"` in `config.toml` and place matching relative files (e.g. `review/quality.md`) to override built-in prompts without touching source code.
-
----
-
-## Security & Vendor Policy Note
-
-- **Strict single-user access control**: Always restrict `allowed_users` and `allowed_user_ids` to trusted accounts.
-- **No remote metadata leakage**: `coding-bot session` never writes hostnames, local paths, or session IDs into commit messages or remote PR bodies—everything stays inside your private SQLite ledger.
-- **Vendor policy**: Keep consumer flat-rate subscriptions strictly personal and single-user. For 24/7 headless daemons or messaging bots, prefer officially permitted headless CLIs or metered API keys rather than routing consumer OAuth subscriptions through automated third-party harnesses.
+> **Security &amp; Vendor Policy**: Always restrict `allowed_users` / `allowed_user_ids` to trusted accounts. `coding-bot session` never writes machine labels, local paths, or session IDs into remote PRs or commits. Keep consumer flat-rate subscriptions single-user; prefer officially permitted headless CLIs or metered API keys for 24/7 bots.

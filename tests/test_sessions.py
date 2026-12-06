@@ -750,6 +750,169 @@ class SafeAttachAndInboxIntegrationTests(unittest.TestCase):
             finally:
                 daemon.stop()
 
+    def test_install_git_hook_smart_defaults_install_service_timeout_zero_and_windows_helpers(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        from coding_bot import cli, platform_utils
+        from coding_bot.config import ConfigError, load_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hook_cfg_path = tmp_path / "hook.toml"
+            hooks_dir = tmp_path / "hooks"
+
+            # 1. `coding-bot install git-hook --label dev-box` auto-infers local mode & ssh_target
+            rc = cli.main(
+                [
+                    "install",
+                    "git-hook",
+                    "--label",
+                    "dev-box",
+                    "--hook-config",
+                    str(hook_cfg_path),
+                    "--hooks-dir",
+                    str(hooks_dir),
+                    "--no-git-global",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            loaded = load_hook_config(hook_cfg_path)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded.host_id, "dev-box")
+            self.assertEqual(loaded.ssh_target, "dev-box")
+            self.assertEqual(loaded.report_mode, "local")
+            hook_text = (hooks_dir / "pre-push").read_text(encoding="utf-8")
+            self.assertIn("MINGW*|MSYS*|CYGWIN*", hook_text)
+
+            # 2. `coding-bot install git-hook --bot-host bot-srv --label laptop --skip-check`
+            # auto-infers --mode ssh and --ssh-target laptop
+            rc2 = cli.main(
+                [
+                    "install",
+                    "git-hook",
+                    "--bot-host",
+                    "bot-srv",
+                    "--label",
+                    "laptop",
+                    "--hook-config",
+                    str(hook_cfg_path),
+                    "--hooks-dir",
+                    str(hooks_dir),
+                    "--no-git-global",
+                    "--skip-check",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            loaded2 = load_hook_config(hook_cfg_path)
+            assert loaded2 is not None
+            self.assertEqual(loaded2.report_mode, "ssh")
+            self.assertEqual(loaded2.bot_ssh_target, "bot-srv")
+            self.assertEqual(loaded2.ssh_target, "laptop")
+
+            # 3. `coding-bot sessions` top-level shortcut works
+            self.assertEqual(
+                cli.main(
+                    [
+                        "sessions",
+                        "--hook-config",
+                        str(hook_cfg_path),
+                        "--db",
+                        str(tmp_path / "empty.db"),
+                    ]
+                ),
+                0,
+            )
+
+            # 4. `timeout_sec = 0` accepted for active-keepalive mode; negative rejected
+            cfg_path = tmp_path / "cfg.toml"
+            cfg_path.write_text(
+                """
+[general]
+triggers = ["@bot"]
+reply_marker = "<!-- coding-bot -->"
+default_backend = "agy"
+default_effort = "high"
+default_timeout_sec = 0
+work_root = "~/.coding-bot"
+
+[general.mode_defaults.dev]
+effort = "high"
+timeout_sec = 0
+
+[providers.g]
+type = "gitea"
+base_url = "https://git.example.com"
+allowed_users = ["alice"]
+token_env = "TOK"
+
+[[repos]]
+provider = "g"
+slug = "org/repo"
+
+[agents.agy]
+bin = "agy"
+default_model = "neon"
+""",
+                encoding="utf-8",
+            )
+            cfg_ok = load_config(cfg_path)
+            self.assertEqual(cfg_ok.general.default_timeout_sec, 0)
+            self.assertEqual(cfg_ok.get_mode_defaults("dev").timeout_sec, 0)
+
+            # 5. `coding-bot install service` supports linux & windows manifests
+            linux_unit = tmp_path / "coding-bot.service"
+            win_ps1 = tmp_path / "install-task.ps1"
+            self.assertEqual(
+                cli.main(
+                    [
+                        "install",
+                        "service",
+                        "--platform",
+                        "linux",
+                        "--config",
+                        str(cfg_path),
+                        "--output",
+                        str(linux_unit),
+                    ]
+                ),
+                0,
+            )
+            self.assertIn("[Service]", linux_unit.read_text(encoding="utf-8"))
+            self.assertEqual(
+                cli.main(
+                    [
+                        "install",
+                        "service",
+                        "--platform",
+                        "windows",
+                        "--config",
+                        str(cfg_path),
+                        "--output",
+                        str(win_ps1),
+                    ]
+                ),
+                0,
+            )
+            self.assertIn("Register-ScheduledTask", win_ps1.read_text(encoding="utf-8"))
+
+            # Negative timeout_sec still fails validation
+            bad_cfg = tmp_path / "bad.toml"
+            bad_cfg.write_text(
+                cfg_path.read_text(encoding="utf-8").replace("default_timeout_sec = 0", "default_timeout_sec = -5"),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(bad_cfg)
+
+            # 6. Windows platform helper isolation check
+            with mock.patch.object(platform_utils, "is_windows", return_value=True):
+                kwargs = platform_utils.popen_group_kwargs()
+                self.assertIn("creationflags", kwargs)
+                self.assertNotIn("start_new_session", kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from coding_bot.config import AgentConfig, ConfigError, resolve_secret
 from coding_bot.models import AgentResult
+from coding_bot.platform_utils import popen_group_kwargs, terminate_process_group
 
 _RETRY_AFTER_MS_RE = re.compile(r"retry[_-]?after[_-]?ms[\"'\s:=]+(\d+)", re.IGNORECASE)
 _RETRY_AFTER_SEC_RE = re.compile(
@@ -286,7 +287,7 @@ class AgentRunner(ABC):
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
-                start_new_session=True,
+                **popen_group_kwargs(),
             )
         except FileNotFoundError:
             elapsed = time.monotonic() - started
@@ -390,7 +391,7 @@ class AgentRunner(ABC):
         cancelled = False
         timed_out = False
         stalled = False
-        deadline = started + timeout_sec
+        deadline = (started + timeout_sec) if timeout_sec > 0 else None
         last_heartbeat = started
 
         try:
@@ -400,7 +401,7 @@ class AgentRunner(ABC):
                     cancelled = True
                     self._terminate_process_group(proc.pid)
                     break
-                if now >= deadline:
+                if deadline is not None and now >= deadline:
                     timed_out = True
                     self._terminate_process_group(proc.pid)
                     break
@@ -595,12 +596,7 @@ class AgentRunner(ABC):
 
     @staticmethod
     def _terminate_process_group(pid: int) -> None:
-        try:
-            os.killpg(pid, signal.SIGTERM)
-            time.sleep(0.5)
-            os.killpg(pid, signal.SIGKILL)
-        except OSError:
-            pass
+        terminate_process_group(pid)
 
 
 def _try_parse_json_dict(text: str) -> dict | None:

@@ -333,9 +333,9 @@ def _parse_mode_defaults(raw_modes: Any) -> dict[str, ModeDefaultsConfig]:
             raise ConfigError(
                 f"[general.mode_defaults.{mode}].effort must be one of {VALID_EFFORTS}"
             )
-        if not isinstance(timeout, int) or timeout <= 0:
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout < 0:
             raise ConfigError(
-                f"[general.mode_defaults.{mode}].timeout_sec must be a positive integer"
+                f"[general.mode_defaults.{mode}].timeout_sec must be a non-negative integer (0 = unlimited)"
             )
         result[mode] = ModeDefaultsConfig(effort=effort, timeout_sec=timeout)
     return result
@@ -614,8 +614,14 @@ def load_config(path: str | Path) -> AppConfig:
         raise ConfigError(f"[general].default_effort must be one of {VALID_EFFORTS}")
 
     default_timeout_sec = general_raw.get("default_timeout_sec", 900)
-    if not isinstance(default_timeout_sec, int) or default_timeout_sec <= 0:
-        raise ConfigError("[general].default_timeout_sec must be a positive integer")
+    if (
+        not isinstance(default_timeout_sec, int)
+        or isinstance(default_timeout_sec, bool)
+        or default_timeout_sec < 0
+    ):
+        raise ConfigError(
+            "[general].default_timeout_sec must be a non-negative integer (0 = unlimited)"
+        )
 
     work_root_str = _require_non_empty_str(general_raw, "work_root", "[general]")
 

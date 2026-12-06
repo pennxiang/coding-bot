@@ -11,6 +11,7 @@ from coding_bot.sessions.adapters import (
 )
 from coding_bot.sessions.attach import AttachPlan, build_attach_plan, prepare_safe_worktree
 from coding_bot.sessions.cli import (
+    configure_install_git_hook_parser,
     dispatch_session_command,
     format_sessions_text,
     register_session_subcommands,
@@ -61,6 +62,7 @@ __all__ = [
     "TransportError",
     "build_attach_plan",
     "build_transport",
+    "configure_install_git_hook_parser",
     "detect_active_session",
     "dispatch_session_command",
     "format_sessions_text",

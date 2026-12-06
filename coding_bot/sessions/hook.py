@@ -27,9 +27,12 @@ def _toml_quote(val: str) -> str:
 def load_hook_config(path: Path = DEFAULT_HOOK_CONFIG_PATH) -> HookConfig | None:
     """Load per-machine hook configuration from `~/.coding-bot/hook.toml`."""
     target = Path(path).expanduser()
-    if not target.is_file():
+    try:
+        if not target.is_file():
+            return None
+        raw = tomllib.loads(target.read_text(encoding="utf-8"))
+    except OSError:
         return None
-    raw = tomllib.loads(target.read_text(encoding="utf-8"))
     host_id = str(raw.get("host_id") or socket.gethostname()).strip()
     return HookConfig(
         host_id=host_id,
@@ -159,8 +162,18 @@ REMOTE_URL="$2"
 STDIN_DATA="$(cat)"
 
 # 1. Best-effort session tracking (never blocks `git push` on error or offline state).
+# Compatible with macOS, Linux, and Windows Git Bash (auto-selects `;` vs `:` PYTHONPATH sep).
 if [ -n "$STDIN_DATA" ]; then
-  printf '%s\\n' "$STDIN_DATA" | PYTHONPATH={root_q}:"${{PYTHONPATH:-}}" {py_q} -m coding_bot \\
+  PY_SEP=":"
+  case "$(uname -s 2>/dev/null || true)" in
+    MINGW*|MSYS*|CYGWIN*) PY_SEP=";" ;;
+  esac
+  if [ -n "${{PYTHONPATH:-}}" ]; then
+    CB_PYTHONPATH={root_q}"$PY_SEP""$PYTHONPATH"
+  else
+    CB_PYTHONPATH={root_q}
+  fi
+  printf '%s\\n' "$STDIN_DATA" | PYTHONPATH="$CB_PYTHONPATH" {py_q} -m coding_bot \\
     session record \\
     --hook-config {cfg_q} \\
     --remote-name "$REMOTE_NAME" \\

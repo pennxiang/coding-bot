@@ -135,23 +135,70 @@ def _resolve_effective_hook_config(
     )
 
 
+def _default_host_label() -> str:
+    raw = socket.gethostname().strip()
+    return raw.split(".")[0] if raw else "local"
+
+
+def _prompt_with_default(prompt_text: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    try:
+        answer = input(f"{prompt_text}{suffix}: ").strip()
+    except EOFError:
+        return default
+    return answer or default
+
+
 def _cmd_install_hook(args: argparse.Namespace) -> int:
-    mode = args.mode.strip().lower()
+    raw_mode = (args.mode or "").strip().lower()
+    raw_label = (args.label or "").strip()
+    raw_bot_host = (args.bot_host or "").strip()
+    raw_ssh_target = (args.ssh_target or "").strip()
+
+    interactive = bool(getattr(args, "interactive", False))
+    if (
+        not interactive
+        and not getattr(args, "yes", False)
+        and not raw_mode
+        and not raw_label
+        and not raw_bot_host
+        and sys.stdin.isatty()
+    ):
+        interactive = True
+
+    if interactive:
+        default_lbl = raw_label or _default_host_label()
+        raw_label = _prompt_with_default("Machine label (host_id)", default_lbl)
+        if not raw_bot_host and not raw_mode:
+            raw_bot_host = _prompt_with_default(
+                "Central coding-bot SSH host (leave empty if this machine runs coding-bot)",
+                "",
+            )
+        if not raw_mode:
+            raw_mode = "ssh" if raw_bot_host else "local"
+        if not raw_ssh_target:
+            raw_ssh_target = _prompt_with_default(
+                "SSH alias for other hosts to reach this machine",
+                raw_label,
+            )
+
+    mode = raw_mode or ("ssh" if raw_bot_host else "local")
     if mode not in ("local", "ssh"):
         print("Error: --mode must be 'local' or 'ssh'", file=sys.stderr)
         return 1
-    if mode == "ssh" and not args.bot_host:
+    if mode == "ssh" and not raw_bot_host:
         print("Error: --bot-host is required when --mode ssh", file=sys.stderr)
         return 1
 
-    host_id = (args.label or socket.gethostname()).strip()
+    host_id = raw_label or _default_host_label()
+    ssh_target = raw_ssh_target or host_id
     cfg = HookConfig(
         host_id=host_id,
-        ssh_target=(args.ssh_target or "").strip(),
+        ssh_target=ssh_target,
         report_mode=mode,
         local_db_path=Path(args.local_db).expanduser(),
         central_db_path=Path(args.central_db).expanduser(),
-        bot_ssh_target=(args.bot_host or "").strip(),
+        bot_ssh_target=raw_bot_host,
         bot_cli_cmd=(args.bot_cli_cmd or "python3 -m coding_bot").strip(),
         default_client=(args.default_client or "").strip(),
         timeout_sec=max(2, int(args.timeout)),
@@ -407,36 +454,80 @@ def _cmd_attach(args: argparse.Namespace) -> int:
     return int(proc.returncode)
 
 
+def configure_install_git_hook_parser(parser: argparse.ArgumentParser) -> None:
+    """Attach flags for `coding-bot install git-hook` (and legacy `session install-hook`)."""
+    parser.add_argument(
+        "--label", default="", help="Machine host_id label (default: short local hostname)"
+    )
+    parser.add_argument(
+        "--bot-host",
+        default="",
+        help="SSH host running coding-bot (sets --mode ssh automatically when provided)",
+    )
+    parser.add_argument(
+        "--ssh-target",
+        default="",
+        help="SSH alias for other hosts to reach this machine (default: same as --label)",
+    )
+    parser.add_argument(
+        "--mode",
+        default="",
+        choices=["", "local", "ssh"],
+        help="Sync mode (auto-inferred: 'ssh' when --bot-host is set, else 'local')",
+    )
+    parser.add_argument("--bot-cli-cmd", default="python3 -m coding_bot", help="Remote CLI command")
+    parser.add_argument(
+        "--central-db", default="~/.coding-bot/state.db", help="Central state.db path"
+    )
+    parser.add_argument(
+        "--local-db",
+        default="~/.coding-bot/local-sessions.db",
+        help="Local offline backup DB path",
+    )
+    parser.add_argument("--default-client", default="", help="Optional default client_id override")
+    parser.add_argument("--timeout", type=int, default=5, help="SSH connect timeout seconds")
+    parser.add_argument("--hook-config", default=str(DEFAULT_HOOK_CONFIG_PATH))
+    parser.add_argument("--hooks-dir", default=str(DEFAULT_HOOKS_DIR))
+    parser.add_argument("--no-git-global", action="store_true", help="Do not set git core.hooksPath")
+    parser.add_argument("--skip-check", action="store_true", help="Skip SSH connectivity check")
+    parser.add_argument(
+        "--allow-one-way",
+        action="store_true",
+        help="Allow install even if reverse SSH check fails",
+    )
+    parser.add_argument(
+        "-i", "--interactive", action="store_true", help="Run interactive setup prompts"
+    )
+    parser.add_argument(
+        "-y", "--yes", action="store_true", help="Accept smart defaults without prompting"
+    )
+    parser.set_defaults(_session_handler=_cmd_install_hook)
+
+
+def _configure_list_parser(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--hook-config", default=str(DEFAULT_HOOK_CONFIG_PATH))
+    parser.add_argument("--db", default="")
+    parser.add_argument("--repo", default="")
+    parser.add_argument("--host", default="")
+    parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--json", action="store_true")
+    parser.set_defaults(_session_handler=_cmd_list)
+
+
 def register_session_subcommands(subparsers: argparse._SubParsersAction) -> None:
-    """Attach `coding-bot session <...>` and top-level `coding-bot attach` onto main CLI."""
+    """Attach `coding-bot session <...>`, `coding-bot sessions`, and `coding-bot attach`."""
     p_sess = subparsers.add_parser(
         "session",
         help="Manage PR/branch-to-session tracking hooks, ledger sync, and resume",
     )
     sess_sub = p_sess.add_subparsers(dest="session_command", required=True)
 
-    p_inst = sess_sub.add_parser("install-hook", help="Install global chained pre-push hook")
-    p_inst.add_argument("--label", default="", help="Machine host_id label (default: hostname)")
-    p_inst.add_argument("--ssh-target", default="", help="SSH alias for other hosts to reach here")
-    p_inst.add_argument("--mode", default="local", choices=["local", "ssh"], help="Sync mode")
-    p_inst.add_argument("--bot-host", default="", help="SSH target of central coding-bot machine")
-    p_inst.add_argument("--bot-cli-cmd", default="python3 -m coding_bot", help="Remote CLI command")
-    p_inst.add_argument("--central-db", default="~/.coding-bot/state.db", help="Central state.db path")
-    p_inst.add_argument(
-        "--local-db", default="~/.coding-bot/local-sessions.db", help="Local offline backup DB path"
+    configure_install_git_hook_parser(
+        sess_sub.add_parser(
+            "install-hook",
+            help="Alias for `coding-bot install git-hook`",
+        )
     )
-    p_inst.add_argument("--default-client", default="", help="Optional default client_id override")
-    p_inst.add_argument("--timeout", type=int, default=5, help="SSH connect timeout seconds")
-    p_inst.add_argument("--hook-config", default=str(DEFAULT_HOOK_CONFIG_PATH))
-    p_inst.add_argument("--hooks-dir", default=str(DEFAULT_HOOKS_DIR))
-    p_inst.add_argument("--no-git-global", action="store_true", help="Do not set git core.hooksPath")
-    p_inst.add_argument("--skip-check", action="store_true", help="Skip SSH connectivity check")
-    p_inst.add_argument(
-        "--allow-one-way",
-        action="store_true",
-        help="Allow install even if reverse SSH check fails",
-    )
-    p_inst.set_defaults(_session_handler=_cmd_install_hook)
 
     p_rec = sess_sub.add_parser("record", help="Record a git push event (invoked by pre-push hook)")
     p_rec.add_argument("--hook-config", default=str(DEFAULT_HOOK_CONFIG_PATH))
@@ -469,14 +560,10 @@ def register_session_subcommands(subparsers: argparse._SubParsersAction) -> None
     p_sync.add_argument("--limit", type=int, default=100)
     p_sync.set_defaults(_session_handler=_cmd_sync)
 
-    p_ls = sess_sub.add_parser("list", help="List tracked PR/branch sessions")
-    p_ls.add_argument("--hook-config", default=str(DEFAULT_HOOK_CONFIG_PATH))
-    p_ls.add_argument("--db", default="")
-    p_ls.add_argument("--repo", default="")
-    p_ls.add_argument("--host", default="")
-    p_ls.add_argument("--limit", type=int, default=20)
-    p_ls.add_argument("--json", action="store_true")
-    p_ls.set_defaults(_session_handler=_cmd_list)
+    _configure_list_parser(sess_sub.add_parser("list", help="List tracked PR/branch sessions"))
+    _configure_list_parser(
+        subparsers.add_parser("sessions", help="Shortcut for `coding-bot session list`")
+    )
 
     def _configure_attach(parser: argparse.ArgumentParser) -> None:
         parser.add_argument("target", help="Target PR/branch (e.g. repo#123, #123, URL, or branch)")

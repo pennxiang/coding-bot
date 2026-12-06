@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Mapping
 
+from coding_bot.platform_utils import collect_process_ancestry_windows, is_windows
 from coding_bot.sessions.adapters.agy import AgyCliAdapter, AgyIdeAdapter
 from coding_bot.sessions.adapters.base import DetectionContext, SessionAdapter
 from coding_bot.sessions.adapters.claude import ClaudeCliAdapter, ClaudeIdeAdapter
@@ -42,7 +43,9 @@ def registered_session_adapters() -> tuple[str, ...]:
 
 
 def collect_process_ancestry(max_depth: int = 10) -> tuple[str, ...]:
-    """Best-effort inspect parent process commands on POSIX to detect the invoking CLI/IDE."""
+    """Best-effort inspect parent process commands (POSIX `ps` or Windows PowerShell CIM)."""
+    if is_windows():
+        return collect_process_ancestry_windows(max_depth=max_depth)
     ancestry: list[str] = []
     pid = os.getppid()
     seen: set[int] = set()

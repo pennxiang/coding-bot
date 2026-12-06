@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from coding_bot.config import AgentConfig, ConfigError
 from coding_bot.models import AgentResult
+from coding_bot.platform_utils import is_windows, popen_group_kwargs
 from coding_bot.runners.base import AgentRunner, _try_parse_json_dict, classify_cli_error
 
 _SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"})
@@ -328,14 +329,15 @@ class _WorkspaceToolkit:
             max(1, int(args.get("timeout_sec") or self.command_timeout_sec)),
             self.command_timeout_sec,
         )
+        shell_argv = ["cmd", "/c", command] if is_windows() else ["/bin/sh", "-c", command]
         proc = subprocess.Popen(
-            ["/bin/sh", "-c", command],
+            shell_argv,
             cwd=str(self.worktree_root),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            start_new_session=True,
+            **popen_group_kwargs(),
         )
         deadline = time.monotonic() + timeout
         timed_out = False
@@ -538,7 +540,7 @@ class BaseAPIRunner(AgentRunner):
         total_tok = 0
         step_count = 0
         final_text = ""
-        deadline = started + max(10, timeout_sec)
+        deadline = (started + max(10, timeout_sec)) if timeout_sec > 0 else None
 
         with log_path.open("w", encoding="utf-8") as log_fp:
             log_fp.write(
@@ -569,28 +571,30 @@ class BaseAPIRunner(AgentRunner):
                         total_tokens=total_tok,
                         error_category="cancelled",
                     )
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    self._save_session(session_id, messages)
-                    return AgentResult(
-                        success=False,
-                        text=final_text,
-                        structured_json=None,
-                        exit_code=-1,
-                        elapsed_sec=time.monotonic() - started,
-                        raw_log_path=str(log_path),
-                        error_message=f"API execution timed out after {timeout_sec}s.",
-                        backend=self.cfg.name,
-                        model_id=model_id,
-                        effort=effort,
-                        session_id=session_id,
-                        input_tokens=total_in,
-                        output_tokens=total_out,
-                        total_tokens=total_tok,
-                        error_category="timeout",
-                    )
-
-                per_call_timeout = min(remaining, float(idle_timeout_sec or 300))
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._save_session(session_id, messages)
+                        return AgentResult(
+                            success=False,
+                            text=final_text,
+                            structured_json=None,
+                            exit_code=-1,
+                            elapsed_sec=time.monotonic() - started,
+                            raw_log_path=str(log_path),
+                            error_message=f"API execution timed out after {timeout_sec}s.",
+                            backend=self.cfg.name,
+                            model_id=model_id,
+                            effort=effort,
+                            session_id=session_id,
+                            input_tokens=total_in,
+                            output_tokens=total_out,
+                            total_tokens=total_tok,
+                            error_category="timeout",
+                        )
+                    per_call_timeout = min(remaining, float(idle_timeout_sec or 300))
+                else:
+                    per_call_timeout = float(idle_timeout_sec or 300)
                 log_fp.write(f"[turn {turn}] calling {model_id}...\n")
                 log_fp.flush()
                 try:
