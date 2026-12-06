@@ -1,4 +1,4 @@
-# coding-bot
+<h1 align="center">coding-bot</h1>
 
 <div align="center">
   <b>Watch PRs, not terminal sessions — a zero-dependency 24/7 Git coding agent daemon with high-signal IM alerts &amp; cross-machine session resume</b><br /><br />

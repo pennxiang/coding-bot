@@ -1,4 +1,4 @@
-# coding-bot
+<h1 align="center">coding-bot</h1>
 
 <div align="center">
   <b>只盯 PR，不再盯终端会话 —— 零第三方依赖的 24/7 Git 编程 Agent 守护进程、高信号 IM 告警与跨机原会话恢复</b><br /><br />
