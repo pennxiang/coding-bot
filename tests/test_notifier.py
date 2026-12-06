@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 from coding_bot.config import TelegramNotificationConfig, WebhookNotificationConfig
+from coding_bot.models import ForgeEvent
 from coding_bot.notifier import ProgressSnapshot, TelegramNotifier, WebhookNotifier
 
 
@@ -100,6 +101,54 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(len(posted), 1)
         self.assertEqual(posted[0]["event"], "failed")
         self.assertEqual(posted[0]["patch_path"], "/tmp/p.patch")
+
+    def test_telegram_and_webhook_forge_event_notifications(self) -> None:
+        ev = ForgeEvent(
+            event_type="review_changes",
+            repo_key="gitea:acme/demo-repo",
+            repo_slug="acme/demo-repo",
+            issue_number=42,
+            is_pr=True,
+            item_title="Fix timeout",
+            author="bob",
+            summary="总评：请处理边界条件",
+            details=("• client.py:18 — 增加超时参数",),
+            html_url="https://git.example.com/acme/demo-repo/pulls/42",
+            action_hint="demo-repo #42 fix 根据 review 意见修改",
+            dedupe_key="review:gitea:acme/demo-repo:42:1",
+        )
+        tg = TelegramNotifier(
+            TelegramNotificationConfig(chat_id="999", bot_token_env="TG_TOK"),
+            "bot-secret",
+        )
+        wh = WebhookNotifier(
+            WebhookNotificationConfig(
+                url="https://hooks.example.com/notify",
+                events=("forge_event",),
+            )
+        )
+        tg_sent: list[dict] = []
+        wh_sent: list[dict] = []
+
+        def fake_urlopen(req, timeout=15):
+            payload = json.loads(req.data.decode("utf-8"))
+            if "api.telegram.org" in req.full_url:
+                tg_sent.append(payload)
+                return _FakeResp({"ok": True, "result": {"message_id": 88}})
+            wh_sent.append(payload)
+            return _FakeResp({"ok": True})
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            tg.on_forge_event(ev)
+            wh.on_forge_event(ev)
+
+        self.assertEqual(len(tg_sent), 1)
+        self.assertIn("🔴 [Review 要求修改] demo-repo #42", tg_sent[0]["text"])
+        self.assertIn("client.py:18", tg_sent[0]["text"])
+        self.assertEqual(len(wh_sent), 1)
+        self.assertEqual(wh_sent[0]["event"], "forge_event")
+        self.assertEqual(wh_sent[0]["event_type"], "review_changes")
+        self.assertEqual(wh_sent[0]["issue_number"], 42)
 
 
 if __name__ == "__main__":

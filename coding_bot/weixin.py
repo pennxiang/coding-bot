@@ -22,7 +22,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from coding_bot.config import ConfigError, WeixinConfig, resolve_secret
-from coding_bot.notifier import Notifier, ProgressSnapshot
+from coding_bot.models import ForgeEvent
+from coding_bot.notifier import Notifier, ProgressSnapshot, format_forge_event_text
 
 logger = logging.getLogger("coding_bot.weixin")
 
@@ -499,6 +500,16 @@ class WeixinNotifier(Notifier):
     def on_quota_warning(self, message: str) -> None:
         self._try_push(f"⚠️ 订阅配额预警\n{message}")
 
+    def on_forge_event(self, event: ForgeEvent) -> None:
+        text = format_forge_event_text(event)
+        if not self._try_push(text):
+            logger.info(
+                "WeChat inbox push skipped/rejected for %s #%d (%s) — send a DM (e.g. `消息`) to refresh context_token.",
+                event.repo_slug,
+                event.issue_number,
+                event.event_type,
+            )
+
 
 class WeixinBridge:
     """Background long-polling thread routing personal WeChat ClawBot messages to CodingBotDaemon."""
@@ -529,9 +540,9 @@ class WeixinBridge:
         """Send an asynchronous reply back to a WeChat user using their context_token."""
         tok = context_token
         if not tok:
-            cached_uid, cached_tok = self.state_cache.get_target()
-            if not user_id or cached_uid == user_id:
-                tok = cached_tok
+            latest = self.state_cache.get_latest_context(user_id)
+            if latest is not None and (not user_id or latest[0] == user_id):
+                tok = latest[1]
         if not user_id or not tok or not text.strip():
             return False
         return self.client.send_text(user_id, text, tok)

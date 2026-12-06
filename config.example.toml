@@ -76,7 +76,27 @@ timeout_sec = 7200
 #
 # [notifications.webhook]
 # url = "https://example.com/webhook"
-# events = ["started", "finished", "failed", "quota_warning"]
+# events = ["started", "finished", "failed", "quota_warning", "forge_event"]
+
+# ---- Optional High-Signal Gitea/GitHub Inbox Watcher (Comments / PR Reviews / CI) ----
+# Filters out forge noise and pushes only events relevant to you (your PRs/Issues, assigned,
+# requested reviews, and @mentions) through active channels (WeChat / Telegram / Webhook).
+# [inbox]
+# enabled = true
+# poll_interval_sec = 45
+# watch_users = []                    # Empty defaults to each provider's allowed_users
+# include_bot_touched = true          # Also watch open PRs/Issues touched by coding-bot
+# notify_comments = true
+# notify_mentions = true
+# notify_reviews = true
+# notify_review_requested = true
+# notify_ci_failure = true            # Immediate push on CI failure/error
+# notify_ci_success = true            # Single debounced summary when all CI checks pass
+# ci_pass_settle_sec = 30
+# max_inline_comments = 5
+# ci_authors = ["jenkins", "ci", "ci-bot", "bot-ci", "gitea-actions", "drone"]
+# ignore_authors = []
+# ignore_body_patterns = ["^/ci\\b", "^/retest\\b", "^/lgtm\\b"]
 
 # ---- Optional Personal WeChat ClawBot (Tencent iLink Bot API, zero extra deps) ----
 # Run `python3 -m coding_bot weixin-login --config config.toml` to scan QR and bind.

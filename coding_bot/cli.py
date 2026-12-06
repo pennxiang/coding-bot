@@ -16,6 +16,7 @@ from coding_bot.board import BoardService, format_board_text, snapshot_to_dict
 from coding_bot.config import AppConfig, ConfigError, load_config, resolve_token
 from coding_bot.daemon import CodingBotDaemon
 from coding_bot.dashboard import DashboardServer
+from coding_bot.inbox import format_inbox_history_text
 from coding_bot.models import Comment
 from coding_bot.notifier import NullNotifier, ProgressSnapshot, create_notifier
 from coding_bot.parser import CommandParseError, parse_comment
@@ -80,6 +81,15 @@ def _cmd_check_config(args: argparse.Namespace) -> int:
             f"Dashboard: {dash_state} "
             f"(http://{cfg.dashboard.host}:{cfg.dashboard.port}, "
             f"cache_ttl={cfg.dashboard.cache_ttl_sec}s)"
+        )
+    if cfg.inbox is not None:
+        inbox_state = "enabled" if cfg.inbox.enabled else "disabled"
+        print(
+            f"Inbox watcher: {inbox_state} "
+            f"(poll_interval={cfg.inbox.poll_interval_sec}s, "
+            f"reviews={cfg.inbox.notify_reviews}, "
+            f"ci_fail={cfg.inbox.notify_ci_failure}, "
+            f"ci_pass={cfg.inbox.notify_ci_success})"
         )
     if cfg.general.workspace_roots:
         roots_str = [str(p) for p in cfg.general.workspace_roots]
@@ -307,6 +317,35 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
         server.serve_forever()
     finally:
         store.close()
+    return 0
+
+
+def _cmd_inbox(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.poll:
+        if cfg.inbox is None or not cfg.inbox.enabled:
+            print("Inbox watcher is not enabled in config.toml ([inbox].enabled = true).", file=sys.stderr)
+            return 1
+        daemon = CodingBotDaemon(cfg, start_workers=False)
+        try:
+            assert daemon.inbox_watcher is not None
+            emitted = daemon.inbox_watcher.poll_once()
+            print(f"Inbox poll complete; emitted {emitted} alert(s).")
+            rows = daemon.store.list_recent_inbox_events(limit=max(1, args.limit), only_notified=True)
+            print(format_inbox_history_text(rows, bot_name=cfg.general.bot_name))
+        finally:
+            daemon.stop()
+        return 0
+
+    store = StateStore(cfg.general.work_root / "state.db")
+    try:
+        rows = store.list_recent_inbox_events(limit=max(1, args.limit), only_notified=True)
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+    else:
+        print(format_inbox_history_text(rows, bot_name=cfg.general.bot_name))
     return 0
 
 
@@ -747,6 +786,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-remote", action="store_true", help="Skip live Gitea/GitHub API status queries"
     )
 
+    p_inbox = sub.add_parser("inbox", help="Show recent high-signal Gitea/GitHub alerts or poll once")
+    p_inbox.add_argument("--config", default=str(Path("config.toml")), help="Path to config.toml")
+    p_inbox.add_argument("--limit", type=int, default=15, help="Max recent events to display")
+    p_inbox.add_argument("--poll", action="store_true", help="Run one inbox PR/review/CI poll pass now")
+    p_inbox.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
     p_dash = sub.add_parser("dashboard", help="Run standalone local HTTP Web task board")
     p_dash.add_argument("--config", default=str(Path("config.toml")), help="Path to config.toml")
     p_dash.add_argument("--host", default="", help="Bind host (overrides [dashboard].host)")
@@ -791,6 +836,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_usage(args)
         if args.command == "board":
             return _cmd_board(args)
+        if args.command == "inbox":
+            return _cmd_inbox(args)
         if args.command == "dashboard":
             return _cmd_dashboard(args)
         if args.command == "test-notify":

@@ -7,7 +7,9 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from coding_bot.models import TaskRecord
+from typing import Any
+
+from coding_bot.models import ForgeEvent, TaskRecord
 
 
 def utc_now_iso() -> str:
@@ -81,6 +83,20 @@ class StateStore:
                     value TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS inbox_events (
+                    dedupe_key TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    repo_key TEXT NOT NULL,
+                    issue_number INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    html_url TEXT NOT NULL,
+                    notified INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_inbox_events_created
+                    ON inbox_events (created_at DESC);
                 """
             )
             cols = {
@@ -434,3 +450,102 @@ class StateStore:
         with self._lock:
             self._conn.execute("DELETE FROM kv_state WHERE key = ?", (key,))
             self._conn.commit()
+
+    def is_inbox_seen(self, dedupe_key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM inbox_events WHERE dedupe_key = ?",
+                (str(dedupe_key),),
+            ).fetchone()
+            return row is not None
+
+    def record_inbox_event(self, event: ForgeEvent, *, notified: bool = True) -> bool:
+        """Persist an inbox event dedupe key; returns True if newly inserted."""
+        dedupe_key = str(event.dedupe_key or "").strip()
+        if not dedupe_key:
+            return False
+        created = event.created_at or utc_now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO inbox_events (
+                    dedupe_key, event_type, repo_key, issue_number,
+                    title, author, summary, html_url, notified, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dedupe_key,
+                    event.event_type,
+                    event.repo_key,
+                    int(event.issue_number),
+                    event.item_title,
+                    event.author,
+                    event.summary,
+                    event.html_url,
+                    1 if notified else 0,
+                    created,
+                ),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_recent_inbox_events(
+        self,
+        *,
+        limit: int = 15,
+        only_notified: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Return recent recorded inbox events ordered newest-first."""
+        where_sql = "WHERE notified = 1" if only_notified else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT dedupe_key, event_type, repo_key, issue_number,
+                       title, author, summary, html_url, notified, created_at
+                FROM inbox_events
+                {where_sql}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [
+                {
+                    "dedupe_key": str(r["dedupe_key"]),
+                    "event_type": str(r["event_type"]),
+                    "repo_key": str(r["repo_key"]),
+                    "issue_number": int(r["issue_number"]),
+                    "title": str(r["title"]),
+                    "author": str(r["author"]),
+                    "summary": str(r["summary"]),
+                    "html_url": str(r["html_url"]),
+                    "notified": bool(r["notified"]),
+                    "created_at": str(r["created_at"]),
+                }
+                for r in rows
+            ]
+
+    def list_touched_issue_numbers(
+        self, repo_key: str, *, since_iso: str | None = None
+    ) -> set[int]:
+        """Return distinct positive issue/PR numbers with coding-bot task history in `repo_key`."""
+        with self._lock:
+            if since_iso:
+                rows = self._conn.execute(
+                    """
+                    SELECT DISTINCT issue_number
+                    FROM tasks
+                    WHERE repo_key = ? AND issue_number > 0 AND created_at >= ?
+                    """,
+                    (repo_key, since_iso),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT DISTINCT issue_number
+                    FROM tasks
+                    WHERE repo_key = ? AND issue_number > 0
+                    """,
+                    (repo_key,),
+                ).fetchall()
+            return {int(r["issue_number"]) for r in rows}

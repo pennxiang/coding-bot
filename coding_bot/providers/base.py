@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from coding_bot.models import Comment, IssueOrPR, RemoteItemStatus
+from coding_bot.models import (
+    CheckStatus,
+    Comment,
+    IssueOrPR,
+    PullReview,
+    RemoteItemStatus,
+    ReviewInlineComment,
+)
 
 
 class ProviderError(RuntimeError):
@@ -75,3 +82,21 @@ class ForgeProvider(ABC):
             head_sha=item.head_sha,
             head_branch=item.head_branch,
         )
+
+    def list_open_prs(self, repo_slug: str, limit: int = 50) -> list[IssueOrPR]:
+        """List currently open pull requests in a repository."""
+        return []
+
+    def list_pr_reviews(self, repo_slug: str, pr_number: int) -> list[PullReview]:
+        """List submitted reviews on a pull request."""
+        return []
+
+    def list_review_comments(
+        self, repo_slug: str, pr_number: int, review_id: str
+    ) -> list[ReviewInlineComment]:
+        """List inline code-diff comments belonging to one PR review."""
+        return []
+
+    def list_commit_checks(self, repo_slug: str, commit_sha: str) -> list[CheckStatus]:
+        """List latest CI check / commit statuses for a commit SHA."""
+        return []

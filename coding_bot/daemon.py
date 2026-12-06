@@ -28,6 +28,7 @@ from coding_bot.formatter import (
 )
 from coding_bot.gc import LifecycleCleaner
 from coding_bot.git_ops import GitWorkspaceManager, is_protected_branch
+from coding_bot.inbox import InboxWatcher, format_inbox_history_text
 from coding_bot.models import AgentResult, Comment, IssueOrPR, ParsedCommand, RepoContext, TaskRecord
 from coding_bot.notifier import (
     CompositeNotifier,
@@ -244,6 +245,7 @@ class CodingBotDaemon:
         self._last_polled: dict[str, float] = {}
         self._last_gc: float = 0.0
         self._last_quota_check: float = 0.0
+        self._last_inbox_poll: float = 0.0
         self._warned_quota_keys: set[tuple[str, str]] = set()
         self.rate_governor = rate_limit_governor or BackendRateLimitGovernor()
         self._transient_retry_base_sec = transient_retry_base_sec
@@ -338,6 +340,15 @@ class CodingBotDaemon:
                     on_message=self.handle_weixin_message,
                     poll_timeout_sec=self.config.weixin.poll_timeout_sec,
                 )
+
+        self.inbox_watcher: InboxWatcher | None = None
+        if self.config.inbox is not None and self.config.inbox.enabled:
+            self.inbox_watcher = InboxWatcher(
+                config=self.config,
+                store=self.store,
+                providers=self._providers,
+                notifier=self.notifier,
+            )
 
     def _get_issue_lock(self, repo_key: str, issue_num: int) -> threading.Lock:
         key = (repo_key, issue_num)
@@ -484,6 +495,17 @@ class CodingBotDaemon:
                 continue
 
             if comment.author not in provider_cfg.allowed_users:
+                if self.inbox_watcher is not None:
+                    try:
+                        self.inbox_watcher.handle_comment(repo_cfg, provider_cfg, provider, comment)
+                    except Exception as exc:
+                        logger.warning(
+                            "Inbox comment handling failed for %s #%d comment=%s: %s",
+                            repo_key,
+                            comment.issue_number,
+                            comment.id,
+                            exc,
+                        )
                 self.store.mark_comment_processed(repo_key, comment.id)
                 continue
 
@@ -2129,23 +2151,33 @@ class CodingBotDaemon:
             chat_tip = ""
             if wx_cfg is not None and wx_cfg.chat_enabled:
                 chat_tip = (
-                    "\n6. new / 重置 — 清空微信自由对话上下文\n"
-                    "7. 直接发送自然语言 — 只读查询本地仓库/代码（仅限本人，不改文件）"
+                    "\n7. new / 重置 — 清空微信自由对话上下文\n"
+                    "8. 直接发送自然语言 — 只读查询本地仓库/代码（仅限本人，不改文件）"
                 )
             return (
                 f"📖 {bot_name} 微信指令帮助\n"
                 f"可用仓库：{repo_names}\n\n"
                 "1. status — 查看运行中与最近任务\n"
                 "2. board / 看板 [天数] — 查看任务看板、PR 合入状态与 CI/Review 卡点\n"
-                "3. usage — 查看今日 Token 与订阅余量\n"
-                "4. cancel [仓库] #<编号> — 取消任务\n"
-                "5. <仓库> #<编号> [mode] [说明] — 触发 Gitea/GitHub 任务"
+                "3. inbox / 消息 [条数] — 查看最近精选 Gitea 提醒（评论/Review/CI）\n"
+                "4. usage — 查看今日 Token 与订阅余量\n"
+                "5. cancel [仓库] #<编号> — 取消任务\n"
+                "6. <仓库> #<编号> [mode] [说明] — 触发 Gitea/GitHub 任务"
                 f"{chat_tip}\n\n"
                 "示例：\n"
                 f"- {sample_repo} #123 ask 分析一下原因\n"
                 f"- {sample_repo} #456 review deep\n"
                 f"- {sample_repo} #456 resume"
             )
+
+        if head in ("inbox", "/inbox", "消息", "动态"):
+            limit = 10
+            if len(tokens) >= 2 and tokens[1].isdigit():
+                limit = max(1, min(int(tokens[1]), 30))
+            if self.inbox_watcher is None:
+                return "📭 精选消息监听（[inbox]）尚未在 config.toml 中启用。"
+            rows = self.store.list_recent_inbox_events(limit=limit, only_notified=True)
+            return format_inbox_history_text(rows, bot_name=bot_name)
 
         if head in ("new", "/new", "reset", "/reset", "重置", "新对话"):
             return self._reset_weixin_chat_session(msg.from_user_id)
@@ -2534,6 +2566,17 @@ class CodingBotDaemon:
                             self._poll_repo(repo_cfg)
                         except Exception as exc:
                             logger.exception("Poll error for %s: %s", repo_cfg.repo_key, exc)
+
+                if (
+                    self.inbox_watcher is not None
+                    and self.config.inbox is not None
+                    and (now - self._last_inbox_poll) >= self.config.inbox.poll_interval_sec
+                ):
+                    self._last_inbox_poll = now
+                    try:
+                        self.inbox_watcher.poll_once()
+                    except Exception as exc:
+                        logger.exception("Inbox poll error: %s", exc)
 
                 if now - self._last_gc >= self.config.general.gc_interval_sec:
                     self._last_gc = now

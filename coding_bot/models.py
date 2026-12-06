@@ -37,6 +37,10 @@ class IssueOrPR:
     base_sha: str = ""
     head_clone_url: str = ""
     base_clone_url: str = ""
+    assignees: tuple[str, ...] = ()
+    requested_reviewers: tuple[str, ...] = ()
+    draft: bool = False
+    updated_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -151,6 +155,53 @@ class ReviewSummary:
 
     reviewer: str
     state: str  # APPROVED | REQUEST_CHANGES | COMMENTED
+
+
+@dataclass(frozen=True)
+class ReviewInlineComment:
+    """One inline code-diff comment attached to a PR review."""
+
+    id: str
+    path: str
+    line: int | None
+    body: str
+    author: str = ""
+    html_url: str = ""
+
+
+@dataclass(frozen=True)
+class PullReview:
+    """One submitted PR review (approval, request changes, or comment review)."""
+
+    id: str
+    author: str
+    state: str  # APPROVED | REQUEST_CHANGES | COMMENT | PENDING | REQUEST_REVIEW
+    body: str = ""
+    submitted_at: str = ""
+    commit_id: str = ""
+    dismissed: bool = False
+    comments_count: int | None = None
+    html_url: str = ""
+    inline_comments: tuple[ReviewInlineComment, ...] = ()
+
+
+@dataclass(frozen=True)
+class ForgeEvent:
+    """High-signal normalized Gitea/GitHub event ready for out-of-band push."""
+
+    event_type: str  # comment | mention | review_approved | review_changes | review_comment | review_requested | ci_failed | ci_passed
+    repo_key: str
+    repo_slug: str
+    issue_number: int
+    is_pr: bool
+    item_title: str
+    author: str
+    summary: str
+    details: tuple[str, ...] = ()
+    html_url: str = ""
+    action_hint: str = ""
+    dedupe_key: str = ""
+    created_at: str = ""
 
 
 @dataclass(frozen=True)

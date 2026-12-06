@@ -13,7 +13,15 @@ from datetime import datetime, timezone
 from typing import Any
 
 from coding_bot.config import ProviderConfig
-from coding_bot.models import CheckStatus, Comment, IssueOrPR, RemoteItemStatus, ReviewSummary
+from coding_bot.models import (
+    CheckStatus,
+    Comment,
+    IssueOrPR,
+    PullReview,
+    RemoteItemStatus,
+    ReviewInlineComment,
+    ReviewSummary,
+)
 from coding_bot.providers.base import ForgeProvider, ProviderError
 
 _ISSUE_NUM_RE = re.compile(r"/(?:issues|pulls)/(\d+)$")
@@ -265,30 +273,56 @@ class GiteaProvider(ForgeProvider):
         comments.sort(key=self._sort_key)
         return comments
 
+    @staticmethod
+    def _extract_usernames(users_obj: Any, fallback_single: Any = None) -> tuple[str, ...]:
+        names: list[str] = []
+        seen: set[str] = set()
+        raw_list = users_obj if isinstance(users_obj, list) else []
+        candidates = list(raw_list)
+        if isinstance(fallback_single, dict):
+            candidates.append(fallback_single)
+        for u in candidates:
+            if not isinstance(u, dict):
+                continue
+            uname = str(u.get("login") or u.get("username") or "").strip()
+            if uname and uname.lower() not in seen:
+                seen.add(uname.lower())
+                names.append(uname)
+        return tuple(names)
+
+    def _parse_pr(self, repo_slug: str, pr: dict[str, Any], fallback_num: int = 0) -> IssueOrPR:
+        user = pr.get("user") or {}
+        head = pr.get("head") or {}
+        base = pr.get("base") or {}
+        head_repo = head.get("repo") or {}
+        base_repo = base.get("repo") or {}
+        title = str(pr.get("title") or "")
+        return IssueOrPR(
+            number=int(pr.get("number", fallback_num)),
+            title=title,
+            body=str(pr.get("body") or ""),
+            author=str(user.get("login") or user.get("username") or ""),
+            is_pr=True,
+            state=str(pr.get("state") or "open"),
+            html_url=str(pr.get("html_url") or ""),
+            head_branch=str(head.get("ref") or ""),
+            head_sha=str(head.get("sha") or ""),
+            base_branch=str(base.get("ref") or ""),
+            base_sha=str(base.get("sha") or ""),
+            head_clone_url=str(head_repo.get("clone_url") or self.repo_clone_url(repo_slug)),
+            base_clone_url=str(base_repo.get("clone_url") or self.repo_clone_url(repo_slug)),
+            assignees=self._extract_usernames(pr.get("assignees"), pr.get("assignee")),
+            requested_reviewers=self._extract_usernames(pr.get("requested_reviewers")),
+            draft=bool(pr.get("draft")) or title.lower().startswith(("wip:", "draft:")),
+            updated_at=str(pr.get("updated_at") or ""),
+        )
+
     def get_issue_or_pr(self, repo_slug: str, number: int) -> IssueOrPR:
         owner, repo = repo_slug.split("/", 1)
         try:
             pr = self._request("GET", f"/repos/{owner}/{repo}/pulls/{number}")
-            user = pr.get("user") or {}
-            head = pr.get("head") or {}
-            base = pr.get("base") or {}
-            head_repo = head.get("repo") or {}
-            base_repo = base.get("repo") or {}
-            return IssueOrPR(
-                number=int(pr.get("number", number)),
-                title=str(pr.get("title") or ""),
-                body=str(pr.get("body") or ""),
-                author=str(user.get("login") or user.get("username") or ""),
-                is_pr=True,
-                state=str(pr.get("state") or "open"),
-                html_url=str(pr.get("html_url") or ""),
-                head_branch=str(head.get("ref") or ""),
-                head_sha=str(head.get("sha") or ""),
-                base_branch=str(base.get("ref") or ""),
-                base_sha=str(base.get("sha") or ""),
-                head_clone_url=str(head_repo.get("clone_url") or self.repo_clone_url(repo_slug)),
-                base_clone_url=str(base_repo.get("clone_url") or self.repo_clone_url(repo_slug)),
-            )
+            if isinstance(pr, dict):
+                return self._parse_pr(repo_slug, pr, fallback_num=number)
         except ProviderError as exc:
             if exc.status_code != 404:
                 raise
@@ -309,6 +343,8 @@ class GiteaProvider(ForgeProvider):
             base_branch=default_branch,
             base_clone_url=clone_url,
             head_clone_url=clone_url,
+            assignees=self._extract_usernames(issue.get("assignees"), issue.get("assignee")),
+            updated_at=str(issue.get("updated_at") or ""),
         )
 
     def list_thread_comments(
@@ -379,6 +415,134 @@ class GiteaProvider(ForgeProvider):
     def repo_clone_url(self, repo_slug: str) -> str:
         return f"{self.base_url}/{repo_slug}.git"
 
+    def list_open_prs(self, repo_slug: str, limit: int = 50) -> list[IssueOrPR]:
+        owner, repo = repo_slug.split("/", 1)
+        page_size = max(1, min(limit, 50))
+        max_pages = 4
+        seen_nums: set[int] = set()
+        prs: list[IssueOrPR] = []
+        for page in range(1, max_pages + 1):
+            query: dict[str, Any] = {"state": "open", "limit": page_size}
+            if page > 1:
+                query["page"] = page
+            data = self._request("GET", f"/repos/{owner}/{repo}/pulls", query=query)
+            batch = data if isinstance(data, list) else []
+            if not batch:
+                break
+            for item in batch:
+                if not isinstance(item, dict):
+                    continue
+                parsed = self._parse_pr(repo_slug, item)
+                if parsed.number > 0 and parsed.number not in seen_nums:
+                    seen_nums.add(parsed.number)
+                    prs.append(parsed)
+            if len(batch) < page_size:
+                break
+        return prs
+
+    def list_pr_reviews(self, repo_slug: str, pr_number: int) -> list[PullReview]:
+        owner, repo = repo_slug.split("/", 1)
+        data = self._request("GET", f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews")
+        reviews: list[PullReview] = []
+        for rv in data if isinstance(data, list) else []:
+            if not isinstance(rv, dict):
+                continue
+            rid = str(rv.get("id") or "").strip()
+            if not rid:
+                continue
+            raw_state = str(rv.get("state") or "").upper()
+            if raw_state == "CHANGES_REQUESTED":
+                norm_state = "REQUEST_CHANGES"
+            elif raw_state == "COMMENTED":
+                norm_state = "COMMENT"
+            else:
+                norm_state = raw_state
+            user = rv.get("user") or {}
+            author = str(user.get("login") or user.get("username") or "").strip()
+            raw_cnt = rv.get("comments_count")
+            comments_count = int(raw_cnt) if isinstance(raw_cnt, int) else None
+            reviews.append(
+                PullReview(
+                    id=rid,
+                    author=author,
+                    state=norm_state,
+                    body=str(rv.get("body") or "").strip(),
+                    submitted_at=str(rv.get("submitted_at") or ""),
+                    commit_id=str(rv.get("commit_id") or ""),
+                    dismissed=bool(rv.get("dismissed")),
+                    comments_count=comments_count,
+                    html_url=str(rv.get("html_url") or ""),
+                )
+            )
+        return reviews
+
+    def list_review_comments(
+        self, repo_slug: str, pr_number: int, review_id: str
+    ) -> list[ReviewInlineComment]:
+        owner, repo = repo_slug.split("/", 1)
+        try:
+            data = self._request(
+                "GET",
+                f"/repos/{owner}/{repo}/pulls/{pr_number}/reviews/{review_id}/comments",
+            )
+        except ProviderError as exc:
+            if exc.status_code == 404:
+                return []
+            raise
+        comments: list[ReviewInlineComment] = []
+        for item in data if isinstance(data, list) else []:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "").strip()
+            body = str(item.get("body") or "").strip()
+            if not body:
+                continue
+            line: int | None = None
+            for lk in ("new_line_num", "old_line_num", "line", "position"):
+                lv = item.get(lk)
+                if isinstance(lv, int) and lv > 0:
+                    line = lv
+                    break
+            user = item.get("user") or {}
+            author = str(user.get("login") or user.get("username") or "").strip()
+            comments.append(
+                ReviewInlineComment(
+                    id=cid,
+                    path=str(item.get("path") or "").strip(),
+                    line=line,
+                    body=body,
+                    author=author,
+                    html_url=str(item.get("html_url") or ""),
+                )
+            )
+        return comments
+
+    def list_commit_checks(self, repo_slug: str, commit_sha: str) -> list[CheckStatus]:
+        if not commit_sha:
+            return []
+        owner, repo = repo_slug.split("/", 1)
+        combined = self._request(
+            "GET", f"/repos/{owner}/{repo}/commits/{commit_sha}/status"
+        )
+        raw_statuses = (
+            combined.get("statuses") if isinstance(combined, dict) else None
+        ) or []
+        seen_ctx: dict[str, CheckStatus] = {}
+        for st in raw_statuses:
+            if not isinstance(st, dict):
+                continue
+            ctx = str(st.get("context") or st.get("name") or "").strip()
+            if not ctx:
+                continue
+            if ctx not in seen_ctx:
+                seen_ctx[ctx] = CheckStatus(
+                    context=ctx,
+                    state=str(st.get("status") or st.get("state") or "pending").lower(),
+                    description=str(st.get("description") or "").strip(),
+                    target_url=str(st.get("target_url") or "").strip(),
+                )
+        return list(seen_ctx.values())
+
     def get_remote_item_status(self, repo_slug: str, number: int) -> RemoteItemStatus:
         owner, repo = repo_slug.split("/", 1)
         try:
@@ -397,27 +561,7 @@ class GiteaProvider(ForgeProvider):
                 checks: list[CheckStatus] = []
                 if state == "open" and head_sha:
                     try:
-                        combined = self._request(
-                            "GET", f"/repos/{owner}/{repo}/commits/{head_sha}/status"
-                        )
-                        raw_statuses = (
-                            combined.get("statuses") if isinstance(combined, dict) else None
-                        ) or []
-                        seen_ctx: dict[str, CheckStatus] = {}
-                        for st in raw_statuses:
-                            if not isinstance(st, dict):
-                                continue
-                            ctx = str(st.get("context") or st.get("name") or "").strip()
-                            if not ctx:
-                                continue
-                            if ctx not in seen_ctx:
-                                seen_ctx[ctx] = CheckStatus(
-                                    context=ctx,
-                                    state=str(st.get("status") or st.get("state") or "pending").lower(),
-                                    description=str(st.get("description") or "").strip(),
-                                    target_url=str(st.get("target_url") or "").strip(),
-                                )
-                        checks = list(seen_ctx.values())
+                        checks = self.list_commit_checks(repo_slug, head_sha)
                     except ProviderError:
                         pass
 

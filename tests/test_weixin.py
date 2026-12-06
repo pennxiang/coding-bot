@@ -11,7 +11,7 @@ from pathlib import Path
 
 from coding_bot.config import WeixinConfig
 from coding_bot.daemon import CodingBotDaemon
-from coding_bot.models import IssueOrPR
+from coding_bot.models import ForgeEvent, IssueOrPR
 from coding_bot.notifier import ProgressSnapshot
 from coding_bot.quota import QuotaBucket, QuotaReport
 from coding_bot.weixin import (
@@ -164,9 +164,26 @@ class WeixinTests(unittest.TestCase):
 
             notifier.on_job_finished(snap, status="succeeded", pr_url="https://git.example.com/pr/1")
             notifier.on_quota_warning("Gemini 5h: 10%")
-            self.assertEqual(len(sent), 2)
+            notifier.on_forge_event(
+                ForgeEvent(
+                    event_type="ci_failed",
+                    repo_key="gitea:acme/demo-repo",
+                    repo_slug="acme/demo-repo",
+                    issue_number=101,
+                    is_pr=True,
+                    item_title="Test PR",
+                    author="",
+                    summary="失败项：",
+                    details=("• unit-test (2 failed)",),
+                    html_url="https://git.example.com/pr/101",
+                    action_hint="demo-repo #101 debug 分析 CI 失败原因",
+                )
+            )
+            self.assertEqual(len(sent), 3)
             self.assertIn("完成", sent[0][1])
             self.assertIn("配额预警", sent[1][1])
+            self.assertIn("❌ [CI 失败] demo-repo #101", sent[2][1])
+            self.assertIn("demo-repo #101 debug", sent[2][1])
 
     def test_weixin_bridge_and_daemon_bidirectional_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

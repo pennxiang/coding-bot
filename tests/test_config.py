@@ -272,6 +272,54 @@ slug = "org/repo"
             self.assertEqual(cfg.general.log_retention_days, 7)
             self.assertEqual(cfg.general.session_cleanup, "compact")
 
+    def test_inbox_config_parsing_and_invalid_regex_fails_fast(self) -> None:
+        toml_ok = """
+[general]
+triggers = ["@coding-bot"]
+reply_marker = "<!-- coding-bot -->"
+default_backend = "agy"
+default_effort = "high"
+work_root = "~/.coding-bot"
+
+[inbox]
+enabled = true
+poll_interval_sec = 60
+watch_users = ["alice"]
+ci_pass_settle_sec = 15
+max_inline_comments = 4
+ci_authors = ["jenkins", "ci-*"]
+ignore_authors = ["bot-noise"]
+ignore_body_patterns = ["^/ci\\\\b"]
+
+[providers.g]
+type = "gitea"
+base_url = "https://example.com"
+allowed_users = ["alice"]
+token_env = "TOK"
+
+[agents.agy]
+bin = "agy"
+default_model = "neon"
+
+[[repos]]
+provider = "g"
+slug = "org/repo"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cfg.toml"
+            p.write_text(toml_ok, encoding="utf-8")
+            cfg = load_config(p)
+            assert cfg.inbox is not None
+            self.assertTrue(cfg.inbox.enabled)
+            self.assertEqual(cfg.inbox.poll_interval_sec, 60)
+            self.assertEqual(cfg.inbox.ci_pass_settle_sec, 15)
+            self.assertEqual(cfg.inbox.max_inline_comments, 4)
+            self.assertEqual(cfg.inbox.ci_authors, ("jenkins", "ci-*"))
+
+            p.write_text(toml_ok.replace('^/ci\\\\b', '[invalid-regex'), encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(p)
+
 
 if __name__ == "__main__":
     unittest.main()

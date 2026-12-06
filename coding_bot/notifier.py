@@ -19,8 +19,47 @@ from coding_bot.config import (
     WebhookNotificationConfig,
     resolve_secret,
 )
+from coding_bot.models import ForgeEvent
 
 logger = logging.getLogger("coding_bot.notifier")
+
+FORGE_EVENT_LABELS: dict[str, str] = {
+    "mention": "💬 [@提及]",
+    "comment": "💬 [新评论]",
+    "review_approved": "✅ [Review 通过]",
+    "review_changes": "🔴 [Review 要求修改]",
+    "review_comment": "📝 [PR Review 意见]",
+    "review_requested": "👀 [邀请你 Review]",
+    "ci_failed": "❌ [CI 失败]",
+    "ci_passed": "✅ [CI 全部通过]",
+}
+
+
+def format_forge_event_text(event: ForgeEvent) -> str:
+    """Render a ForgeEvent as a concise, mobile-friendly notification card."""
+    label = FORGE_EVENT_LABELS.get(event.event_type, f"🔔 [{event.event_type}]")
+    repo_short = event.repo_slug.rsplit("/", 1)[-1]
+    lines = [f"{label} {repo_short} #{event.issue_number}"]
+    if event.item_title:
+        title_s = event.item_title[:80] + ("…" if len(event.item_title) > 80 else "")
+        lines.append(f"标题：{title_s}")
+    if event.author:
+        role_label = (
+            "审核人"
+            if event.event_type in ("review_approved", "review_changes", "review_comment")
+            else "作者"
+        )
+        lines.append(f"{role_label}：@{event.author}")
+    if event.summary:
+        lines.append(event.summary)
+    for detail in event.details:
+        if detail:
+            lines.append(detail)
+    if event.html_url:
+        lines.append(f"链接：{event.html_url}")
+    if event.action_hint:
+        lines.append(f"快捷指令：{event.action_hint}")
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -80,6 +119,10 @@ class Notifier(ABC):
     @abstractmethod
     def on_quota_warning(self, message: str) -> None:
         """Called when subscription quota drops below warning threshold."""
+
+    def on_forge_event(self, event: ForgeEvent) -> None:
+        """Called when a high-signal forge inbox event (comment/review/CI) occurs."""
+        return None
 
 
 class NullNotifier(Notifier):
@@ -156,6 +199,13 @@ class CompositeNotifier(Notifier):
                 n.on_quota_warning(message)
             except Exception as exc:
                 logger.warning("Notifier %s on_quota_warning failed: %s", type(n).__name__, exc)
+
+    def on_forge_event(self, event: ForgeEvent) -> None:
+        for n in self._notifiers:
+            try:
+                n.on_forge_event(event)
+            except Exception as exc:
+                logger.warning("Notifier %s on_forge_event failed: %s", type(n).__name__, exc)
 
 
 class TelegramNotifier(Notifier):
@@ -339,6 +389,17 @@ class TelegramNotifier(Notifier):
             },
         )
 
+    def on_forge_event(self, event: ForgeEvent) -> None:
+        self._api_call(
+            "sendMessage",
+            {
+                "chat_id": self.cfg.chat_id,
+                "text": format_forge_event_text(event),
+                "disable_notification": False,
+                "disable_web_page_preview": True,
+            },
+        )
+
 
 class WebhookNotifier(Notifier):
     """Posts structured JSON event notifications to a generic HTTP webhook endpoint."""
@@ -411,6 +472,33 @@ class WebhookNotifier(Notifier):
 
     def on_quota_warning(self, message: str) -> None:
         self._post("quota_warning", {"message": message})
+
+    def on_forge_event(self, event: ForgeEvent) -> None:
+        ev_name = event.event_type.lower()
+        selected_event = ""
+        if ev_name in self.cfg.events:
+            selected_event = ev_name
+        elif "forge_event" in self.cfg.events:
+            selected_event = "forge_event"
+        else:
+            return
+        self._post(
+            selected_event,
+            {
+                "event_type": event.event_type,
+                "repo_key": event.repo_key,
+                "repo_slug": event.repo_slug,
+                "issue_number": event.issue_number,
+                "is_pr": event.is_pr,
+                "item_title": event.item_title,
+                "author": event.author,
+                "summary": event.summary,
+                "details": list(event.details),
+                "html_url": event.html_url,
+                "action_hint": event.action_hint,
+                "text": format_forge_event_text(event),
+            },
+        )
 
 
 def create_notifier(cfg: NotificationsConfig) -> Notifier:

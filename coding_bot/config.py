@@ -52,7 +52,7 @@ class WebhookNotificationConfig:
     """Generic HTTP webhook notification settings (Bark / Feishu / WeCom / Slack)."""
 
     url: str
-    events: tuple[str, ...] = ("started", "finished", "failed", "quota_warning")
+    events: tuple[str, ...] = ("started", "finished", "failed", "quota_warning", "forge_event")
 
 
 @dataclass(frozen=True)
@@ -175,6 +175,42 @@ class DashboardConfig:
     cache_ttl_sec: int = 30
 
 
+DEFAULT_CI_AUTHORS: tuple[str, ...] = (
+    "jenkins",
+    "ci",
+    "ci-bot",
+    "bot-ci",
+    "gitea-actions",
+    "drone",
+)
+DEFAULT_IGNORE_BODY_PATTERNS: tuple[str, ...] = (
+    r"^/ci\b",
+    r"^/retest\b",
+    r"^/lgtm\b",
+)
+
+
+@dataclass(frozen=True)
+class InboxConfig:
+    """High-signal forge inbox watcher settings (comments, PR reviews, CI results)."""
+
+    enabled: bool = False
+    poll_interval_sec: int = 45
+    watch_users: tuple[str, ...] = ()
+    include_bot_touched: bool = True
+    notify_comments: bool = True
+    notify_mentions: bool = True
+    notify_reviews: bool = True
+    notify_review_requested: bool = True
+    notify_ci_failure: bool = True
+    notify_ci_success: bool = True
+    ci_pass_settle_sec: int = 30
+    max_inline_comments: int = 5
+    ci_authors: tuple[str, ...] = DEFAULT_CI_AUTHORS
+    ignore_authors: tuple[str, ...] = ()
+    ignore_body_patterns: tuple[str, ...] = DEFAULT_IGNORE_BODY_PATTERNS
+
+
 @dataclass(frozen=True)
 class AppConfig:
     """Root validated application configuration."""
@@ -186,6 +222,7 @@ class AppConfig:
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
     weixin: WeixinConfig | None = None
     dashboard: DashboardConfig | None = None
+    inbox: InboxConfig | None = None
 
     def get_mode_defaults(self, mode: str) -> ModeDefaultsConfig:
         if mode in self.general.mode_defaults:
@@ -272,7 +309,9 @@ def _parse_notifications(raw_notif: Any) -> NotificationsConfig:
         if not isinstance(raw_wh, dict):
             raise ConfigError("[notifications.webhook] must be a table")
         url = _require_non_empty_str(raw_wh, "url", "[notifications.webhook]")
-        events_raw = raw_wh.get("events", ["started", "finished", "failed", "quota_warning"])
+        events_raw = raw_wh.get(
+            "events", ["started", "finished", "failed", "quota_warning", "forge_event"]
+        )
         if not isinstance(events_raw, list) or not all(
             isinstance(e, str) and e.strip() for e in events_raw
         ):
@@ -369,6 +408,84 @@ def _parse_dashboard(raw_dash: Any) -> DashboardConfig | None:
         host=host_raw.strip(),
         port=port,
         cache_ttl_sec=cache_ttl_sec,
+    )
+
+
+def _parse_str_list(raw_inbox: dict[str, Any], key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    val = raw_inbox.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+        raise ConfigError(f"[inbox].{key} must be a list of non-empty strings")
+    return tuple(x.strip() for x in val)
+
+
+def _parse_bool_opt(raw_inbox: dict[str, Any], key: str, default: bool) -> bool:
+    val = raw_inbox.get(key, default)
+    if not isinstance(val, bool):
+        raise ConfigError(f"[inbox].{key} must be a boolean")
+    return val
+
+
+def _parse_inbox(raw_inbox: Any) -> InboxConfig | None:
+    if raw_inbox is None:
+        return None
+    if not isinstance(raw_inbox, dict):
+        raise ConfigError("[inbox] must be a table")
+
+    enabled = _parse_bool_opt(raw_inbox, "enabled", True)
+    poll_interval_sec = raw_inbox.get("poll_interval_sec", 45)
+    if (
+        not isinstance(poll_interval_sec, int)
+        or isinstance(poll_interval_sec, bool)
+        or poll_interval_sec <= 0
+    ):
+        raise ConfigError("[inbox].poll_interval_sec must be a positive integer")
+
+    ci_pass_settle_sec = raw_inbox.get("ci_pass_settle_sec", 30)
+    if (
+        not isinstance(ci_pass_settle_sec, int)
+        or isinstance(ci_pass_settle_sec, bool)
+        or ci_pass_settle_sec < 0
+    ):
+        raise ConfigError("[inbox].ci_pass_settle_sec must be a non-negative integer")
+
+    max_inline_comments = raw_inbox.get("max_inline_comments", 5)
+    if (
+        not isinstance(max_inline_comments, int)
+        or isinstance(max_inline_comments, bool)
+        or max_inline_comments <= 0
+    ):
+        raise ConfigError("[inbox].max_inline_comments must be a positive integer")
+
+    watch_users = _parse_str_list(raw_inbox, "watch_users", ())
+    ci_authors = _parse_str_list(raw_inbox, "ci_authors", DEFAULT_CI_AUTHORS)
+    ignore_authors = _parse_str_list(raw_inbox, "ignore_authors", ())
+    ignore_body_patterns = _parse_str_list(
+        raw_inbox, "ignore_body_patterns", DEFAULT_IGNORE_BODY_PATTERNS
+    )
+    for pat in ignore_body_patterns:
+        try:
+            re.compile(pat, re.IGNORECASE | re.MULTILINE)
+        except re.error as exc:
+            raise ConfigError(f"[inbox].ignore_body_patterns invalid regex '{pat}': {exc}") from exc
+
+    return InboxConfig(
+        enabled=enabled,
+        poll_interval_sec=poll_interval_sec,
+        watch_users=watch_users,
+        include_bot_touched=_parse_bool_opt(raw_inbox, "include_bot_touched", True),
+        notify_comments=_parse_bool_opt(raw_inbox, "notify_comments", True),
+        notify_mentions=_parse_bool_opt(raw_inbox, "notify_mentions", True),
+        notify_reviews=_parse_bool_opt(raw_inbox, "notify_reviews", True),
+        notify_review_requested=_parse_bool_opt(raw_inbox, "notify_review_requested", True),
+        notify_ci_failure=_parse_bool_opt(raw_inbox, "notify_ci_failure", True),
+        notify_ci_success=_parse_bool_opt(raw_inbox, "notify_ci_success", True),
+        ci_pass_settle_sec=ci_pass_settle_sec,
+        max_inline_comments=max_inline_comments,
+        ci_authors=ci_authors,
+        ignore_authors=ignore_authors,
+        ignore_body_patterns=ignore_body_patterns,
     )
 
 
@@ -698,6 +815,7 @@ def load_config(path: str | Path) -> AppConfig:
     notifications = _parse_notifications(raw.get("notifications"))
     weixin = _parse_weixin(raw.get("weixin"), general.work_root)
     dashboard = _parse_dashboard(raw.get("dashboard"))
+    inbox = _parse_inbox(raw.get("inbox"))
 
     return AppConfig(
         general=general,
@@ -707,6 +825,7 @@ def load_config(path: str | Path) -> AppConfig:
         notifications=notifications,
         weixin=weixin,
         dashboard=dashboard,
+        inbox=inbox,
     )
 
 

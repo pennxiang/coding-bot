@@ -239,6 +239,105 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(len(seen_urls), 2)
         self.assertEqual([c.id for c in comments], ["202", "203", "201"])
 
+    def test_gitea_open_prs_reviews_inline_comments_and_commit_checks(self) -> None:
+        cfg = ProviderConfig(
+            name="gitea",
+            type="gitea",
+            base_url="https://git.example.com/gitea",
+            allowed_users=("alice",),
+            token_env="TOK",
+        )
+        provider = GiteaProvider(cfg, "secret-token")
+
+        def fake_urlopen(req, timeout=20):
+            url = req.full_url
+            if "/pulls?state=open" in url:
+                return _FakeResp(
+                    [
+                        {
+                            "number": 42,
+                            "title": "Add inbox watcher",
+                            "body": "desc",
+                            "state": "open",
+                            "html_url": "https://git.example.com/gitea/org/repo/pulls/42",
+                            "user": {"login": "alice"},
+                            "assignees": [{"login": "alice"}],
+                            "requested_reviewers": [{"login": "bob"}],
+                            "head": {"ref": "feat/inbox", "sha": "abc123"},
+                            "base": {"ref": "main", "sha": "def456"},
+                            "updated_at": "2026-12-05T00:00:00Z",
+                        }
+                    ]
+                )
+            if url.endswith("/pulls/42/reviews"):
+                return _FakeResp(
+                    [
+                        {
+                            "id": 901,
+                            "user": {"username": "bob"},
+                            "state": "REQUEST_CHANGES",
+                            "body": "Please fix edge case",
+                            "submitted_at": "2026-12-05T01:00:00Z",
+                            "commit_id": "abc123",
+                            "dismissed": False,
+                            "comments_count": 1,
+                            "html_url": "https://git.example.com/gitea/org/repo/pulls/42#review-901",
+                        }
+                    ]
+                )
+            if url.endswith("/pulls/42/reviews/901/comments"):
+                return _FakeResp(
+                    [
+                        {
+                            "id": 5001,
+                            "path": "coding_bot/inbox.py",
+                            "new_line_num": 88,
+                            "body": "Guard empty sha",
+                            "user": {"username": "bob"},
+                            "html_url": "https://git.example.com/gitea/org/repo/pulls/42#comment-5001",
+                        }
+                    ]
+                )
+            if url.endswith("/commits/abc123/status"):
+                return _FakeResp(
+                    {
+                        "state": "failure",
+                        "statuses": [
+                            {
+                                "context": "jenkins/unit",
+                                "status": "failure",
+                                "description": "2 tests failed",
+                                "target_url": "https://ci.example.com/job/1",
+                            },
+                            {
+                                "context": "jenkins/unit",
+                                "status": "pending",
+                                "description": "older status",
+                            },
+                        ],
+                    }
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            prs = provider.list_open_prs("org/repo")
+            reviews = provider.list_pr_reviews("org/repo", 42)
+            inline = provider.list_review_comments("org/repo", 42, "901")
+            checks = provider.list_commit_checks("org/repo", "abc123")
+
+        self.assertEqual(len(prs), 1)
+        self.assertEqual(prs[0].assignees, ("alice",))
+        self.assertEqual(prs[0].requested_reviewers, ("bob",))
+        self.assertEqual(len(reviews), 1)
+        self.assertEqual(reviews[0].state, "REQUEST_CHANGES")
+        self.assertEqual(reviews[0].comments_count, 1)
+        self.assertEqual(len(inline), 1)
+        self.assertEqual(inline[0].path, "coding_bot/inbox.py")
+        self.assertEqual(inline[0].line, 88)
+        self.assertEqual(len(checks), 1)
+        self.assertEqual(checks[0].context, "jenkins/unit")
+        self.assertEqual(checks[0].state, "failure")
+
 
 if __name__ == "__main__":
     unittest.main()
