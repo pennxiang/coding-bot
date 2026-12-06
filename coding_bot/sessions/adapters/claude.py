@@ -125,10 +125,11 @@ def _is_ide_context(ctx: DetectionContext) -> bool:
 
 
 def _has_claude_signal(ctx: DetectionContext) -> bool:
-    if any(k.startswith("CLAUDECODE") or k.startswith("CLAUDE_CODE") for k in ctx.env):
+    # Only match active runtime markers (not static ~/.zshrc config vars like CLAUDE_CODE_*).
+    if ctx.env.get("CLAUDECODE") == "1" or ctx.env.get("CLAUDE_CODE_ENTRYPOINT"):
         return True
     joined = " ".join(ctx.ancestry).lower()
-    return "claude" in joined
+    return re.search(r"(?:^|/|\s)claude(?:\s|$)", joined) is not None
 
 
 class ClaudeCliAdapter(SessionAdapter):

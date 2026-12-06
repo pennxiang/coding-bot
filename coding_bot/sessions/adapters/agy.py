@@ -104,10 +104,15 @@ def _find_latest_agy_session(
 
 
 def _has_agy_signal(ctx: DetectionContext) -> bool:
-    if any(k.startswith(("AGY_", "ANTIGRAVITY_")) for k in ctx.env):
+    # Only match active runtime markers (not static shell exports like AGY_CLI_DISABLE_AUTO_UPDATE).
+    if (
+        ctx.env.get("ANTIGRAVITY_AGENT") == "1"
+        or ctx.env.get("ANTIGRAVITY_CONVERSATION_ID")
+        or ctx.env.get("AGY_CONVERSATION_ID")
+    ):
         return True
     joined = " ".join(ctx.ancestry).lower()
-    return "antigravity" in joined or re.search(r"\bagy\b", joined) is not None
+    return "antigravity" in joined or re.search(r"(?:^|/|\s)agy(?:\s|$)", joined) is not None
 
 
 class AgyCliAdapter(SessionAdapter):
@@ -136,6 +141,10 @@ class AgyCliAdapter(SessionAdapter):
         if env_sid:
             sid = env_sid
             name = _lookup_agy_title(sid)
+            if not name:
+                app_dir = ctx.env.get("ANTIGRAVITY_APP_DATA_DIR")
+                root = (Path(app_dir) / "brain") if app_dir else self.brain_dir.expanduser()
+                _, name = _extract_agy_transcript_summary(root / sid, str(ctx.cwd.resolve()), ctx.branch)
         else:
             sid, name = _find_latest_agy_session(ctx.cwd, ctx.branch, self.brain_dir)
 

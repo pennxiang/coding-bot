@@ -91,10 +91,16 @@ def _find_latest_codex_session(
 
 
 def _has_codex_signal(ctx: DetectionContext) -> bool:
-    if any(k.startswith("CODEX_") for k in ctx.env):
+    # Only match active runtime markers (not static exports like CODEX_HOME).
+    if (
+        ctx.env.get("CODEX_THREAD_ID")
+        or ctx.env.get("CODEX_SESSION")
+        or ctx.env.get("CODEX_SANDBOX")
+        or ctx.env.get("CODEX_CI")
+    ):
         return True
     joined = " ".join(ctx.ancestry).lower()
-    return re.search(r"\bcodex\b", joined) is not None
+    return re.search(r"(?:^|/|\s)codex(?:\s|$)", joined) is not None
 
 
 class CodexCliAdapter(SessionAdapter):

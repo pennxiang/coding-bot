@@ -376,12 +376,33 @@ class SessionAdapterAndHookTests(unittest.TestCase):
             )
             agy_ad = AgyCliAdapter(brain_dir=brain_root)
             det_agy = agy_ad.detect(
-                DetectionContext(cwd=repo_dir, branch="feat/auth", env={"AGY_CLI": "1"})
+                DetectionContext(
+                    cwd=repo_dir,
+                    branch="feat/auth",
+                    env={
+                        "ANTIGRAVITY_AGENT": "1",
+                        "CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE": "1",
+                    },
+                )
             )
             self.assertIsNotNone(det_agy)
             assert det_agy is not None
             self.assertEqual(det_agy.session_id, agy_sid)
             self.assertIn("Fix feat/auth", det_agy.session_name)
+            # Static CLAUDE_CODE_* shell exports must NOT trigger ClaudeCliAdapter
+            self.assertIsNone(
+                c_cli.detect(
+                    DetectionContext(
+                        cwd=repo_dir,
+                        branch="feat/auth",
+                        env={
+                            "ANTIGRAVITY_AGENT": "1",
+                            "CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE": "1",
+                        },
+                        ancestry=("antigravity",),
+                    )
+                )
+            )
             agy_cmd = agy_ad.build_resume_command(
                 BranchSession(**{**bs.to_dict(), "client_id": "agy-cli", "session_id": agy_sid}),
                 wt_dir,
