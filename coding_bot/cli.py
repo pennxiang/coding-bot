@@ -124,6 +124,17 @@ def _cmd_parse(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_bin_path(raw: str) -> str | None:
+    """Resolve an executable path, expanding `~` before falling back to PATH lookup."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    expanded = Path(cleaned).expanduser()
+    if expanded.is_file() and os.access(expanded, os.X_OK):
+        return str(expanded)
+    return shutil.which(cleaned)
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     ok = True
@@ -148,7 +159,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             else:
                 print(f"agent[{aname}] ({acfg.effective_type} @ {acfg.base_url}): OK (no key required)")
         else:
-            path = shutil.which(acfg.bin)
+            path = _resolve_bin_path(acfg.bin)
             if not path:
                 print(f"agent[{aname}] ({acfg.bin}): MISSING")
                 ok = False
@@ -224,6 +235,16 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             )
             ok = False
 
+    if cfg.notifications.welink is not None:
+        from coding_bot.channels.welink import redact_webhook_url, resolve_welink_webhook_url
+
+        try:
+            wl_url = resolve_welink_webhook_url(cfg.notifications.welink)
+            print(f"notifications[welink]: OK ({redact_webhook_url(wl_url)})")
+        except ConfigError as exc:
+            print(f"notifications[welink]: FAILED ({exc})")
+            ok = False
+
     return 0 if ok else 1
 
 
@@ -233,7 +254,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     def _on_signal(signum: int, _frame: object) -> None:
         logging.getLogger("coding_bot.cli").info("Received signal %d, shutting down...", signum)
-        daemon.stop()
+        daemon.request_stop()
 
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)

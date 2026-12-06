@@ -77,6 +77,14 @@ timeout_sec = 7200
 # [notifications.webhook]
 # url = "https://example.com/webhook"
 # events = ["started", "finished", "failed", "quota_warning", "forge_event"]
+#
+# [notifications.welink]
+# # Huawei WeLink Group Robot webhook (supports literal webhook_url or env/Keychain secret):
+# # webhook_url = "https://open.welink.huaweicloud.com/api/werobot/v1/webhook/send?token=YOUR_TOKEN&channel=standard"
+# webhook_url_env = "CODING_BOT_WELINK_WEBHOOK"
+# # webhook_url_keychain = "coding-bot-welink"
+# events = ["finished", "failed", "quota_warning", "forge_event"]
+# max_chars = 2000
 
 # ---- Optional High-Signal Gitea/GitHub Inbox Watcher (Comments / PR Reviews / CI) ----
 # Filters out forge noise and pushes only events relevant to you (your PRs/Issues, assigned,

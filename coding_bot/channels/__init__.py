@@ -9,6 +9,7 @@ from coding_bot.channels.base import InboundHandler, InboundMessage, MessageChan
 from coding_bot.channels.telegram import build_telegram_channel
 from coding_bot.channels.webhook import build_webhook_channel
 from coding_bot.channels.weixin import build_weixin_channel
+from coding_bot.channels.welink import build_welink_channel
 from coding_bot.config import AppConfig
 from coding_bot.notifier import CompositeNotifier, Notifier, NullNotifier
 
@@ -19,6 +20,7 @@ ChannelFactory = Callable[[AppConfig], MessageChannel | None]
 _CHANNEL_REGISTRY: dict[str, ChannelFactory] = {
     "telegram": build_telegram_channel,
     "webhook": build_webhook_channel,
+    "welink": build_welink_channel,
     "weixin": build_weixin_channel,
 }
 

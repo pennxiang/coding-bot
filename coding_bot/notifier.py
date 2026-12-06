@@ -526,6 +526,21 @@ def create_notifier(cfg: NotificationsConfig) -> Notifier:
             WebhookNotifier(cfg.webhook, progress_interval_sec=cfg.progress_interval_sec)
         )
 
+    if cfg.welink is not None:
+        from coding_bot.channels.welink import WeLinkNotifier, resolve_welink_webhook_url
+
+        try:
+            wl_url = resolve_welink_webhook_url(cfg.welink)
+            active.append(
+                WeLinkNotifier(
+                    cfg.welink,
+                    wl_url,
+                    progress_interval_sec=cfg.progress_interval_sec,
+                )
+            )
+        except ConfigError as exc:
+            logger.warning("WeLink notifier disabled: %s", exc)
+
     if not active:
         return NullNotifier()
     if len(active) == 1:

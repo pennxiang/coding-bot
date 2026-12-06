@@ -239,6 +239,8 @@ class CodingBotDaemon:
         self._quota_fetcher = quota_fetcher or (lambda agy_bin: fetch_agy_usage(agy_bin))
 
         self._stop_event = threading.Event()
+        self._stop_lock = threading.Lock()
+        self._stopped = False
         self._active_lock = threading.Lock()
         self._active_cancels: dict[tuple[str, int], list[threading.Event]] = {}
         self._tokens: dict[str, str] = {}
@@ -2487,9 +2489,17 @@ class CodingBotDaemon:
                     ch.send_reply(msg.user_id, reply, msg.reply_context)
             return reply
 
-    def stop(self) -> None:
-        """Stop polling, messaging channels, worker pool, and store."""
+    def request_stop(self) -> None:
+        """Signal the polling loop to exit cleanly (safe to call from signal handlers)."""
         self._stop_event.set()
+
+    def stop(self) -> None:
+        """Stop polling, messaging channels, worker pool, and store (idempotent)."""
+        self._stop_event.set()
+        with self._stop_lock:
+            if self._stopped:
+                return
+            self._stopped = True
         for ch in self.channels:
             try:
                 ch.stop()
@@ -2521,6 +2531,8 @@ class CodingBotDaemon:
             while not self._stop_event.is_set():
                 now = time.monotonic()
                 for repo_cfg in self.config.repos:
+                    if self._stop_event.is_set():
+                        break
                     interval = (
                         repo_cfg.poll_interval_sec or self.config.general.poll_interval_sec
                     )
@@ -2531,6 +2543,9 @@ class CodingBotDaemon:
                             self._poll_repo(repo_cfg)
                         except Exception as exc:
                             logger.exception("Poll error for %s: %s", repo_cfg.repo_key, exc)
+
+                if self._stop_event.is_set():
+                    break
 
                 if (
                     self.inbox_watcher is not None
@@ -2543,6 +2558,9 @@ class CodingBotDaemon:
                     except Exception as exc:
                         logger.exception("Inbox poll error: %s", exc)
 
+                if self._stop_event.is_set():
+                    break
+
                 if now - self._last_gc >= self.config.general.gc_interval_sec:
                     self._last_gc = now
                     try:
@@ -2551,6 +2569,9 @@ class CodingBotDaemon:
                             logger.info("Lifecycle GC completed: %s", stats)
                     except Exception as exc:
                         logger.exception("Lifecycle GC error: %s", exc)
+
+                if self._stop_event.is_set():
+                    break
 
                 if (
                     self.config.general.quota_warn_threshold_pct > 0

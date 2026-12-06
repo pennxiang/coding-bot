@@ -183,13 +183,14 @@ def save_weixin_credentials(
 
 
 class WeixinStateCache:
-    """Thread-safe persistent cache for iLink `get_updates_buf` cursor and per-user `context_token`."""
+    """Thread-safe persistent cache for iLink cursor, `context_token`, and offline pending pushes."""
 
     def __init__(self, state_path: Path) -> None:
         self.state_path = Path(state_path).expanduser()
         self._lock = threading.Lock()
         self._cursor = ""
         self._contexts: dict[str, dict[str, Any]] = {}
+        self._pending_pushes: list[dict[str, Any]] = []
         self._load()
 
     def _load(self) -> None:
@@ -202,12 +203,21 @@ class WeixinStateCache:
                 ctxs = data.get("contexts")
                 if isinstance(ctxs, dict):
                     self._contexts = ctxs
+                pending = data.get("pending_pushes")
+                if isinstance(pending, list):
+                    self._pending_pushes = [
+                        item for item in pending if isinstance(item, dict) and item.get("text")
+                    ]
         except (OSError, json.JSONDecodeError):
             pass
 
     def _save_locked(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"cursor": self._cursor, "contexts": self._contexts}
+        payload = {
+            "cursor": self._cursor,
+            "contexts": self._contexts,
+            "pending_pushes": self._pending_pushes,
+        }
         self.state_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     def get_cursor(self) -> str:
@@ -248,6 +258,73 @@ class WeixinStateCache:
             if best_uid and best_tok:
                 return best_uid, best_tok
             return None
+
+    def enqueue_pending_push(
+        self,
+        text: str,
+        *,
+        dedupe_key: str = "",
+        max_items: int = 20,
+    ) -> int:
+        """Persist an undelivered outbound push so it auto-flushes on next inbound DM."""
+        clean = text.strip()
+        if not clean:
+            return 0
+        limit = max(1, max_items)
+        with self._lock:
+            self._pending_pushes = [
+                item
+                for item in self._pending_pushes
+                if not (
+                    (dedupe_key and item.get("key") == dedupe_key)
+                    or item.get("text") == clean
+                )
+            ]
+            self._pending_pushes.append(
+                {"text": clean, "ts": time.time(), "key": dedupe_key}
+            )
+            if len(self._pending_pushes) > limit:
+                self._pending_pushes = self._pending_pushes[-limit:]
+            self._save_locked()
+            return len(self._pending_pushes)
+
+    def drain_pending_pushes(self, *, max_age_sec: float = 86400.0) -> list[dict[str, Any]]:
+        """Atomically pop all non-expired pending pushes in chronological order."""
+        now = time.time()
+        with self._lock:
+            if not self._pending_pushes:
+                return []
+            valid = [
+                dict(item)
+                for item in self._pending_pushes
+                if (now - float(item.get("ts") or 0.0)) <= max_age_sec
+            ]
+            self._pending_pushes = []
+            self._save_locked()
+            return valid
+
+    def requeue_pending_pushes(
+        self, items: list[dict[str, Any]], *, max_items: int = 20
+    ) -> None:
+        """Re-prepend pending items if auto-flush delivery failed."""
+        if not items:
+            return
+        limit = max(1, max_items)
+        with self._lock:
+            merged = list(items) + list(self._pending_pushes)
+            if len(merged) > limit:
+                merged = merged[-limit:]
+            self._pending_pushes = merged
+            self._save_locked()
+
+    def pending_push_count(self, *, max_age_sec: float = 86400.0) -> int:
+        now = time.time()
+        with self._lock:
+            return sum(
+                1
+                for item in self._pending_pushes
+                if (now - float(item.get("ts") or 0.0)) <= max_age_sec
+            )
 
 
 class WeixinILinkClient:
@@ -452,12 +529,25 @@ class WeixinNotifier(Notifier):
         self.preferred_user_id = preferred_user_id
         self.notify_on_finish = notify_on_finish
 
-    def _try_push(self, text: str) -> bool:
+    def _try_push(
+        self,
+        text: str,
+        *,
+        dedupe_key: str = "",
+        queue_on_failure: bool = True,
+    ) -> bool:
         ctx = self.state_cache.get_latest_context(self.preferred_user_id)
-        if ctx is None:
-            return False
-        uid, tok = ctx
-        return self.client.send_text(uid, text, tok)
+        if ctx is not None:
+            uid, tok = ctx
+            if self.client.send_text(uid, text, tok):
+                return True
+        if queue_on_failure:
+            pending = self.state_cache.enqueue_pending_push(text, dedupe_key=dedupe_key)
+            logger.info(
+                "WeChat push queued for auto-flush on next DM (pending=%d)",
+                pending,
+            )
+        return False
 
     def on_job_started(self, snap: ProgressSnapshot) -> None:
         return None
@@ -495,16 +585,17 @@ class WeixinNotifier(Notifier):
             lines.append(f"摘要：{summary[:240]}")
         if patch_path:
             lines.append(f"补丁已备份：{patch_path}")
-        self._try_push("\n".join(lines))
+        self._try_push("\n".join(lines), dedupe_key=f"job:{snap.job_id}")
 
     def on_quota_warning(self, message: str) -> None:
-        self._try_push(f"⚠️ 订阅配额预警\n{message}")
+        self._try_push(f"⚠️ 订阅配额预警\n{message}", dedupe_key=f"quota:{message[:80]}")
 
     def on_forge_event(self, event: ForgeEvent) -> None:
         text = format_forge_event_text(event)
-        if not self._try_push(text):
+        key = event.dedupe_key or f"{event.repo_key}:{event.issue_number}:{event.event_type}:{event.summary[:60]}"
+        if not self._try_push(text, dedupe_key=f"forge:{key}"):
             logger.info(
-                "WeChat inbox push skipped/rejected for %s #%d (%s) — send a DM (e.g. `消息`) to refresh context_token.",
+                "WeChat inbox push queued for %s #%d (%s) — will auto-flush on next DM.",
                 event.repo_slug,
                 event.issue_number,
                 event.event_type,
@@ -567,8 +658,28 @@ class WeixinBridge:
                 reply = f"❌ 处理指令出错：{exc}"
             if reply and msg.context_token:
                 self.client.send_text(msg.from_user_id, reply, msg.context_token)
+            if msg.context_token:
+                self._flush_pending_pushes(msg.from_user_id, msg.context_token)
             handled += 1
         return handled
+
+    def _flush_pending_pushes(self, user_id: str, context_token: str) -> int:
+        """Deliver queued offline notifications once an inbound DM refreshes context_token."""
+        items = self.state_cache.drain_pending_pushes()
+        if not items:
+            return 0
+        if len(items) == 1:
+            digest = f"📬 补发离线期间未送达的 1 条通知：\n\n{items[0]['text']}"
+        else:
+            parts = [f"📬 补发离线期间未送达的 {len(items)} 条通知："]
+            for idx, item in enumerate(items, 1):
+                parts.append(f"--- [{idx}/{len(items)}] ---\n{item['text']}")
+            digest = "\n\n".join(parts)
+        if not self.client.send_text(user_id, digest, context_token):
+            self.state_cache.requeue_pending_pushes(items)
+            return 0
+        logger.info("Flushed %d pending WeChat notification(s) to %s", len(items), user_id)
+        return len(items)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():

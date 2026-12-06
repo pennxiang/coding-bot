@@ -88,6 +88,25 @@ class WebhookNotificationConfig:
     events: tuple[str, ...] = ("started", "finished", "failed", "quota_warning", "forge_event")
 
 
+DEFAULT_WELINK_EVENTS: tuple[str, ...] = (
+    "finished",
+    "failed",
+    "quota_warning",
+    "forge_event",
+)
+
+
+@dataclass(frozen=True)
+class WeLinkNotificationConfig:
+    """Huawei WeLink Group Robot webhook notification settings."""
+
+    webhook_url: str = ""
+    webhook_url_env: str = ""
+    webhook_url_keychain: str = ""
+    events: tuple[str, ...] = DEFAULT_WELINK_EVENTS
+    max_chars: int = 2000
+
+
 @dataclass(frozen=True)
 class NotificationsConfig:
     """Out-of-band progress and alerting configuration."""
@@ -95,6 +114,7 @@ class NotificationsConfig:
     progress_interval_sec: int = 45
     telegram: TelegramNotificationConfig | None = None
     webhook: WebhookNotificationConfig | None = None
+    welink: WeLinkNotificationConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -375,10 +395,39 @@ def _parse_notifications(raw_notif: Any) -> NotificationsConfig:
             events=tuple(e.strip().lower() for e in events_raw),
         )
 
+    welink_cfg: WeLinkNotificationConfig | None = None
+    raw_wl = raw_notif.get("welink")
+    if raw_wl is not None:
+        if not isinstance(raw_wl, dict):
+            raise ConfigError("[notifications.welink] must be a table")
+        wl_url = str(raw_wl.get("webhook_url", "")).strip()
+        wl_env = str(raw_wl.get("webhook_url_env", "")).strip()
+        wl_kc = str(raw_wl.get("webhook_url_keychain", "")).strip()
+        if not wl_url and not wl_env and not wl_kc:
+            raise ConfigError(
+                "[notifications.welink] must specify webhook_url, webhook_url_env, or webhook_url_keychain"
+            )
+        wl_events_raw = raw_wl.get("events", list(DEFAULT_WELINK_EVENTS))
+        if not isinstance(wl_events_raw, list) or not all(
+            isinstance(e, str) and e.strip() for e in wl_events_raw
+        ):
+            raise ConfigError("[notifications.welink].events must be a list of strings")
+        wl_max_chars = raw_wl.get("max_chars", 2000)
+        if not isinstance(wl_max_chars, int) or wl_max_chars <= 0:
+            raise ConfigError("[notifications.welink].max_chars must be a positive integer")
+        welink_cfg = WeLinkNotificationConfig(
+            webhook_url=wl_url,
+            webhook_url_env=wl_env,
+            webhook_url_keychain=wl_kc,
+            events=tuple(e.strip().lower() for e in wl_events_raw),
+            max_chars=wl_max_chars,
+        )
+
     return NotificationsConfig(
         progress_interval_sec=progress_interval,
         telegram=tg_cfg,
         webhook=wh_cfg,
+        welink=welink_cfg,
     )
 
 
