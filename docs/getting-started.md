@@ -1,5 +1,7 @@
 # Getting Started & Cross-Platform Setup
 
+**English** | [简体中文](./zh-CN/getting-started.md)
+
 `coding-bot` requires **Python 3.11+** and **Git** with **zero third-party Python dependencies**.
 
 ---

@@ -1,5 +1,7 @@
 # Configuration & Execution Safeguards
 
+**English** | [简体中文](./zh-CN/configuration.md)
+
 This guide explains the execution safeguards, timeout semantics, concurrency controls, and notification channels configured in `config.toml`.
 
 ---

@@ -1,5 +1,7 @@
 # Architecture & Plugin Extensibility
 
+**English** | [简体中文](./zh-CN/architecture.md)
+
 `coding-bot` is structured around **zero external dependencies**, **SQLite WAL**, and **three decoupled plugin registries** so downstream distributions can add or remove integrations without touching core daemon code.
 
 ---

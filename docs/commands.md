@@ -1,5 +1,7 @@
 # Command Reference (`coding-bot`)
 
+**English** | [简体中文](./zh-CN/commands.md)
+
 Complete reference for CLI subcommands, Git comment triggers, and bidirectional IM commands.
 
 ---

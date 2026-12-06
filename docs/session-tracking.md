@@ -1,5 +1,7 @@
 # PR-to-Session Tracking & Cross-Machine Attach
 
+**English** | [简体中文](./zh-CN/session-tracking.md)
+
 Stop babysitting terminal tabs after pushing a PR. `coding-bot session` lets you push, move on to your next task, and jump straight back into the exact origin session only when CI fails or a reviewer requests changes—with **zero LLM calls**, **zero token cost**, and **zero metadata leaked to remote Git repositories**.
 
 ---

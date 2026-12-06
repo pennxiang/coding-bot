@@ -17,7 +17,7 @@
 <br />
 
 <div align="center">
-  <img alt="coding-bot 核心闭环示意图" src="./docs/assets/hero-flow.svg" width="100%" />
+  <img alt="coding-bot 核心闭环示意图" src="./docs/assets/zh-CN/hero-flow.svg" width="100%" />
 </div>
 
 ---
@@ -26,8 +26,8 @@
 
 | | |
 |---|---|
-| **🔔 高信号 Forge Inbox 与统一 IM 通道**<br/>过滤 GitHub/Gitea 海量噪音，仅将与你强相关的关键事件（CI 失败、PR Review 结论 + 行内 diff 评论、`@提及`）实时推送到 **微信 ClawBot**（带离线补发队列）、**华为 WeLink**、**Telegram** 或 **Webhook** —— **零 Token 消耗**。<br/><br/><img alt="高信号告警卡片示意图" src="./docs/assets/feature-inbox.svg" /> | **🧭 PR ↔ 会话台账与 Worktree 安全跨机恢复**<br/>通过全局链式 Git `pre-push` hook 自动记录推送机器、客户端与 `session_name`，先落本机 SQLite 离线备份再幂等同步中心机。CI 报错时执行 `coding-bot attach repo#128`，自动在**独立 worktree** 恢复或 `ssh -t` 跳回原机 —— **零 Token 消耗**。<br/><br/><img alt="PR-会话隔离恢复示意图" src="./docs/assets/feature-session.svg" /> |
-| **📋 实时任务看板与隔离工作树执行**<br/>聚合 SQLite 历史与远端 PR 合入状态、合并冲突、CI 与 Review 卡点（`coding-bot board` 或微信发 `看板`）。在隔离 `git worktree` 中执行 `ask` / `review deep` / `debug` / `plan` / `fix` / `dev`，失败自动备份 `.patch` 且 PR 关闭自动 GC。<br/><br/><img alt="任务看板示意图" src="./docs/assets/feature-board.svg" /> | **🔌 双模式执行器与三套插件注册表**<br/>同时支持官方无头 CLI（`agy`、`claude`、`codex`）与零依赖 HTTP API Runner（`openai_api`、`anthropic_api`），支持活跃续命模式（`timeout_sec = 0` + `idle_timeout_sec`）、429 冷却自动 `--resume` 及高度解耦的插件注册机制。<br/><br/><img alt="插件扩展架构示意图" src="./docs/assets/feature-runners.svg" /> |
+| **🔔 高信号 Forge Inbox 与统一 IM 通道**<br/>过滤 GitHub/Gitea 海量噪音，仅将与你强相关的关键事件（CI 失败、PR Review 结论 + 行内 diff 评论、`@提及`）实时推送到 **微信 ClawBot**（带离线补发队列）、**华为 WeLink**、**Telegram** 或 **Webhook** —— **零 Token 消耗**。<br/><br/><img alt="高信号告警卡片示意图" src="./docs/assets/zh-CN/feature-inbox.svg" /> | **🧭 PR ↔ 会话台账与 Worktree 安全跨机恢复**<br/>通过全局链式 Git `pre-push` hook 自动记录推送机器、客户端与 `session_name`，先落本机 SQLite 离线备份再幂等同步中心机。CI 报错时执行 `coding-bot attach repo#128`，自动在**独立 worktree** 恢复或 `ssh -t` 跳回原机 —— **零 Token 消耗**。<br/><br/><img alt="PR-会话隔离恢复示意图" src="./docs/assets/zh-CN/feature-session.svg" /> |
+| **📋 实时任务看板与隔离工作树执行**<br/>聚合 SQLite 历史与远端 PR 合入状态、合并冲突、CI 与 Review 卡点（`coding-bot board` 或微信发 `看板`）。在隔离 `git worktree` 中执行 `ask` / `review deep` / `debug` / `plan` / `fix` / `dev`，失败自动备份 `.patch` 且 PR 关闭自动 GC。<br/><br/><img alt="任务看板示意图" src="./docs/assets/zh-CN/feature-board.svg" /> | **🔌 双模式执行器与三套插件注册表**<br/>同时支持官方无头 CLI（`agy`、`claude`、`codex`）与零依赖 HTTP API Runner（`openai_api`、`anthropic_api`），支持活跃续命模式（`timeout_sec = 0` + `idle_timeout_sec`）、429 冷却自动 `--resume` 及高度解耦的插件注册机制。<br/><br/><img alt="插件扩展架构示意图" src="./docs/assets/zh-CN/feature-runners.svg" /> |
 
 **同时具备**：🛡️ 严格 `allowed_users` 白名单 · ⚡ 实测 ~47 MB 常驻内存 / 0% 空闲 CPU · 🔒 绝不向远端 PR/Commit 泄漏本机或会话元数据 · 🔁 `workspace_roots` 跨仓分析与联动 Draft PR
 
@@ -84,7 +84,7 @@ coding-bot attach demo-repo#128 --list    # 查看同一 PR 历史上的多个 A
 1. 检查 Python >= 3.11 与 git 已安装，在仓库根目录执行 `pip install --no-deps -e .`。
 2. 运行 `coding-bot check-config --config config.toml` 与 `coding-bot doctor --config config.toml`（若缺少 config.toml 则引导我运行 `coding-bot init`）。
 3. 询问我这台机器是“运行 coding-bot 的中心机”还是“上报到远程 --bot-host 的开发机”，然后执行对应的 `coding-bot install git-hook`。
-4. 如遇跨平台细节问题，请先查阅 docs/getting-started.md。
+4. 如遇跨平台细节问题，请先查阅 docs/zh-CN/getting-started.md。
 ```
 
 </details>
@@ -102,7 +102,7 @@ coding-bot attach demo-repo#128 --list    # 查看同一 PR 历史上的多个 A
 **微信 ClawBot 私聊指令**：
 - `status` · `board` / `看板` · `inbox` / `消息` · `sessions` / `会话` · `usage` · `cancel` · `<仓库> #<编号> [模式] ...` · `new` / `重置`
 
-完整指令集手册请见 [docs/commands.md](./docs/commands.md)。
+完整指令集手册请见 [docs/zh-CN/commands.md](./docs/zh-CN/commands.md)。
 
 </details>
 
@@ -116,7 +116,7 @@ coding-bot attach demo-repo#128 --list    # 查看同一 PR 历史上的多个 A
 | **Windows (WSL2)** | ✅ 完整支持 | ✅ 完整支持 | `systemd --user` | Windows 上跑 24/7 守护进程首选 |
 | **Windows (原生)** | ✅ 支持 | ✅ Git Bash | PowerShell 计划任务 | 自动使用 `CREATE_NEW_PROCESS_GROUP` + `taskkill /T /F`；需安装 Git for Windows 与 OpenSSH |
 
-各平台详细部署步骤见 [docs/getting-started.md](./docs/getting-started.md)。
+各平台详细部署步骤见 [docs/zh-CN/getting-started.md](./docs/zh-CN/getting-started.md)。
 
 </details>
 
@@ -136,11 +136,11 @@ coding-bot attach demo-repo#128 --list    # 查看同一 PR 历史上的多个 A
 
 ## 📚 详细文档
 
-- **[快速开始与跨平台部署](./docs/getting-started.md)** — macOS / Linux / Windows（WSL2 与原生）及 `coding-bot install service`
-- **[完整指令集手册](./docs/commands.md)** — CLI 全部子命令、Git 评论触发语法与 IM 私聊指令
-- **[配置与安全护栏详解](./docs/configuration.md)** — 超时机制（`timeout_sec` / `idle_timeout_sec` / `timeout_sec = 0`）、并发锁、429 冷却、日配额与多通道
-- **[PR-会话台账与跨机恢复](./docs/session-tracking.md)** — Local Host / 非 Bot 机 / 远程 Linux / Windows 全场景拓扑、离线备份同步与客户端适配矩阵
-- **[架构与插件扩展指南](./docs/architecture.md)** — `register_runner_type()` / `register_channel_type()` / `register_session_adapter()` 与 SQLite WAL 设计
+- **[快速开始与跨平台部署](./docs/zh-CN/getting-started.md)** — macOS / Linux / Windows（WSL2 与原生）及 `coding-bot install service`
+- **[完整指令集手册](./docs/zh-CN/commands.md)** — CLI 全部子命令、Git 评论触发语法与 IM 私聊指令
+- **[配置与安全护栏详解](./docs/zh-CN/configuration.md)** — 超时机制（`timeout_sec` / `idle_timeout_sec` / `timeout_sec = 0`）、并发锁、429 冷却、日配额与多通道
+- **[PR-会话台账与跨机恢复](./docs/zh-CN/session-tracking.md)** — Local Host / 非 Bot 机 / 远程 Linux / Windows 全场景拓扑、离线备份同步与客户端适配矩阵
+- **[架构与插件扩展指南](./docs/zh-CN/architecture.md)** — `register_runner_type()` / `register_channel_type()` / `register_session_adapter()` 与 SQLite WAL 设计
 
 ---
 
