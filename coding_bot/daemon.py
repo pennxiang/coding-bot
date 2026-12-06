@@ -18,7 +18,6 @@ from typing import Any, Callable
 
 from coding_bot.board import BoardService, format_board_text
 from coding_bot.config import AppConfig, ProviderConfig, RepoConfig, resolve_token
-from coding_bot.dashboard import DashboardServer
 from coding_bot.formatter import (
     extract_json_block,
     render_placeholder,
@@ -285,25 +284,12 @@ class CodingBotDaemon:
             git_mgr=self.git_mgr,
             providers=self._providers,
         )
-        dash_ttl = (
-            float(self.config.dashboard.cache_ttl_sec)
-            if self.config.dashboard is not None
-            else 30.0
-        )
         self.board = BoardService(
             config=self.config,
             store=self.store,
             providers=self._providers,
-            cache_ttl_sec=dash_ttl,
+            cache_ttl_sec=30.0,
         )
-        self.dashboard_server: DashboardServer | None = None
-        if self.config.dashboard is not None and self.config.dashboard.enabled:
-            self.dashboard_server = DashboardServer(
-                board_service=self.board,
-                logs_dir=self.config.general.work_root / "logs",
-                host=self.config.dashboard.host,
-                port=self.config.dashboard.port,
-            )
 
         self.weixin_bridge: WeixinBridge | None = None
         if self.config.weixin is not None and self.config.weixin.enabled:
@@ -2187,10 +2173,7 @@ class CodingBotDaemon:
             if len(tokens) >= 2 and tokens[1].isdigit():
                 days = max(0, min(int(tokens[1]), 90))
             snap = self.board.get_snapshot(days=days)
-            text_out = format_board_text(snap, max_per_bucket=6)
-            if self.dashboard_server is not None:
-                text_out += f"\n\n🌐 本地 Web 看板：{self.dashboard_server.url}"
-            return text_out
+            return format_board_text(snap, max_per_bucket=6)
 
         if head in ("usage", "/usage"):
             agy_cfg = self.config.agents.get("agy")
@@ -2368,8 +2351,12 @@ class CodingBotDaemon:
             return f"⚠️ {budget_err}"
 
         backend = wx_cfg.chat_backend
-        if backend == "claude":
-            return "⚠️ 为符合厂商订阅政策，微信自由对话模式不支持绑定 Claude 订阅，请使用 agy。"
+        agent_cfg = self.config.agents.get(backend)
+        if (
+            backend == "claude"
+            or (agent_cfg is not None and agent_cfg.effective_type == "claude")
+        ) and not (agent_cfg is not None and (agent_cfg.api_key_env or agent_cfg.api_key_keychain)):
+            return "⚠️ 为符合厂商订阅政策，微信自由对话模式不支持绑定 Claude 订阅，请使用 agy 或按量 API Key 后端。"
         if backend not in self._runners:
             return f"❌ 微信自由对话后端 `{backend}` 未在 config.toml 的 [agents] 中配置。"
 
@@ -2517,10 +2504,8 @@ class CodingBotDaemon:
             return reply
 
     def stop(self) -> None:
-        """Stop polling, dashboard server, WeChat bridge, worker pool, and store."""
+        """Stop polling, WeChat bridge, worker pool, and store."""
         self._stop_event.set()
-        if self.dashboard_server is not None:
-            self.dashboard_server.stop()
         if self.weixin_bridge is not None:
             self.weixin_bridge.stop()
         if self._executor is not None:
@@ -2529,23 +2514,13 @@ class CodingBotDaemon:
         self.store.close()
 
     def run_forever(self) -> None:
-        """Run the 24/7 polling loop, dashboard server, WeChat bridge, periodic quota checks, and lifecycle GC."""
+        """Run the 24/7 polling loop, WeChat bridge, periodic quota checks, and lifecycle GC."""
         logger.info(
             "coding-bot started watching %d repo(s) (max_concurrent_jobs=%d, max_write=%d)",
             len(self.config.repos),
             self.config.general.max_concurrent_jobs,
             self.config.general.max_concurrent_write_jobs,
         )
-        if self.dashboard_server is not None:
-            try:
-                self.dashboard_server.start_background()
-            except OSError as exc:
-                logger.warning(
-                    "Failed to start Web dashboard on %s:%d: %s",
-                    self.dashboard_server.host,
-                    self.dashboard_server.port,
-                    exc,
-                )
         if self.weixin_bridge is not None:
             self.weixin_bridge.start()
         try:

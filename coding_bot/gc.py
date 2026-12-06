@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import shutil
 import subprocess
 import time
@@ -93,9 +94,11 @@ class LifecycleCleaner:
         if mode == "keep" or not session_id:
             return False
 
-        if backend == "agy":
-            agent_cfg = self.config.agents.get("agy")
-            agy_bin = agent_cfg.bin if agent_cfg else "agy"
+        agent_cfg = self.config.agents.get(backend.lower())
+        eff_type = agent_cfg.effective_type if agent_cfg is not None else backend.lower()
+
+        if eff_type == "agy":
+            agy_bin = agent_cfg.bin if (agent_cfg and agent_cfg.bin) else "agy"
             subcmd = "clean" if mode == "delete" else "compact"
             try:
                 proc = self._run_cmd(
@@ -110,7 +113,7 @@ class LifecycleCleaner:
                 logger.warning("Failed to %s agy session %s: %s", subcmd, session_id, exc)
                 return False
 
-        if backend == "claude" and mode == "delete":
+        if eff_type == "claude" and mode == "delete":
             if not self.claude_projects_dir.is_dir():
                 return False
             deleted = False
@@ -121,6 +124,19 @@ class LifecycleCleaner:
                         candidate.unlink()
                         deleted = True
             return deleted
+
+        if mode == "delete" and (
+            (agent_cfg is not None and agent_cfg.is_api_backend)
+            or eff_type in ("openai_api", "anthropic_api")
+            or session_id.startswith("api-")
+        ):
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", session_id)
+            candidate = self.config.general.work_root / "api-sessions" / f"{safe}.json"
+            if candidate.is_file():
+                with contextlib.suppress(OSError):
+                    candidate.unlink()
+                    return True
+            return False
 
         return False
 

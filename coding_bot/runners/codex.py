@@ -11,6 +11,17 @@ from coding_bot.runners.base import AgentRunner
 class CodexRunner(AgentRunner):
     """Drives `codex exec` with native sandbox, --add-dir, and reasoning effort override."""
 
+    def build_env(self) -> dict[str, str] | None:
+        env = super().build_env()
+        if env is None:
+            return None
+        api_key = self.resolve_api_key()
+        if api_key:
+            env["OPENAI_API_KEY"] = api_key
+        if self.cfg.base_url:
+            env["OPENAI_BASE_URL"] = self.cfg.base_url
+        return env
+
     def build_command(
         self,
         *,

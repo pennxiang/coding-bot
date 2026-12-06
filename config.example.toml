@@ -94,9 +94,13 @@ timeout_sec = 7200
 # notify_ci_success = true            # Single debounced summary when all CI checks pass
 # ci_pass_settle_sec = 30
 # max_inline_comments = 5
-# ci_authors = ["jenkins", "ci", "ci-bot", "bot-ci", "gitea-actions", "drone"]
+# ci_authors = ["jenkins", "ci", "ci-bot", "bot-ci", "gitea-actions", "github-actions[bot]", "drone"]
 # ignore_authors = []
 # ignore_body_patterns = ["^/ci\\b", "^/retest\\b", "^/lgtm\\b"]
+# # Optional: also poll GitHub global `/notifications` across repos outside `[[repos]]`:
+# github_global_notifications = false
+# github_participating_only = true
+# github_notification_reasons = ["mention", "review_requested", "assign", "author", "comment"]
 
 # ---- Optional Personal WeChat ClawBot (Tencent iLink Bot API, zero extra deps) ----
 # Run `python3 -m coding_bot weixin-login --config config.toml` to scan QR and bind.
@@ -130,13 +134,15 @@ token_keychain = "coding-bot-gitea"
 # tea_bin = "tea"
 draft_title_prefix = "WIP: "
 
-# Optional GitHub provider example:
+# Optional GitHub provider example (token env / Keychain / `gh auth token`):
 # [providers.personal_github]
 # type = "github"
 # base_url = "https://api.github.com"
 # allowed_users = ["your-github-username"]
-# token_env = "CODING_BOT_GITHUB_TOKEN"
-# token_keychain = "coding-bot-github"
+# gh_auth = true                      # Reuse existing `gh auth login` credentials (no manual PAT needed)
+# # gh_host = "github.com"            # Optional GitHub Enterprise hostname
+# # token_env = "CODING_BOT_GITHUB_TOKEN"
+# # token_keychain = "coding-bot-github"
 
 # ---- Watched Repositories ----
 [[repos]]
@@ -158,15 +164,7 @@ allow_push_others_pr = false
 # Optional comment automatically posted to the target PR after push (e.g., "/ci build"):
 # post_push_comment = ""
 
-# ---- Local Web Task Board Dashboard (optional, zero dependencies) ----
-# Shows live Issue/PR status (open/merged/closed), CI checks, review blockers, and job logs.
-# [dashboard]
-# enabled = true
-# host = "127.0.0.1"
-# port = 8765
-# cache_ttl_sec = 30
-
-# ---- Headless CLI Backends ----
+# ---- Agent Backends (Headless CLIs & Direct HTTP API Key Runners) ----
 [agents.agy]
 bin = "agy"
 default_model = "neon"
@@ -182,6 +180,9 @@ hydrogen = "gemini-4-hydrogen"
 bin = "claude"
 default_model = "sonnet"
 max_budget_usd = 5.0
+# Optional: inject metered API Key & custom base_url into official `claude` CLI:
+# api_key_env = "ANTHROPIC_API_KEY"
+# base_url = "https://api.anthropic.com"
 
 [agents.claude.model_aliases]
 sonnet = "sonnet"
@@ -191,7 +192,30 @@ haiku = "haiku"
 [agents.codex]
 bin = "codex"
 default_model = "gpt5"
+# Optional: inject API Key & custom base_url into official `codex` CLI:
+# api_key_env = "OPENAI_API_KEY"
+# base_url = "https://api.openai.com/v1"
 
 [agents.codex.model_aliases]
 gpt5 = "gpt-5"
 o3 = "o3"
+
+# Optional direct zero-dependency HTTP API Agent Runners (no CLI installation required;
+# includes sandboxed read/write tool loop, session resume, and token accounting):
+# [agents.openai]
+# type = "openai_api"
+# base_url = "https://api.openai.com/v1"       # Works with any OpenAI-compatible endpoint (OpenAI / DeepSeek / Qwen / OpenRouter / vLLM)
+# api_key_env = "OPENAI_API_KEY"               # Or api_key_keychain = "coding-bot-openai"
+# default_model = "gpt-4.1"
+# max_tokens = 8192
+# max_turns = 30
+# # [agents.openai.extra_headers]              # Optional custom gateway headers
+# # X-Custom-Header = "value"
+#
+# [agents.anthropic]
+# type = "anthropic_api"
+# base_url = "https://api.anthropic.com"
+# api_key_env = "ANTHROPIC_API_KEY"
+# default_model = "claude-sonnet-4-20250514"
+# max_tokens = 8192
+# max_turns = 30

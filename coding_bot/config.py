@@ -13,6 +13,39 @@ from typing import Any
 VALID_PROVIDER_TYPES = ("gitea", "github")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VALID_SESSION_CLEANUP = ("delete", "compact", "keep")
+BUILTIN_CLI_AGENT_TYPES = ("agy", "claude", "codex")
+BUILTIN_API_AGENT_TYPES = ("openai_api", "anthropic_api")
+REGISTERED_CLI_AGENT_TYPES: set[str] = set(BUILTIN_CLI_AGENT_TYPES)
+REGISTERED_API_AGENT_TYPES: set[str] = set(BUILTIN_API_AGENT_TYPES)
+DEFAULT_API_BASE_URLS: dict[str, str] = {
+    "openai_api": "https://api.openai.com/v1",
+    "anthropic_api": "https://api.anthropic.com",
+}
+
+
+def register_agent_type(agent_type: str, *, is_api: bool = False) -> None:
+    """Register an additional agent runner type (e.g., for downstream/enterprise harnesses)."""
+    key = agent_type.strip().lower()
+    if not key:
+        raise ValueError("agent_type must be non-empty")
+    if is_api:
+        REGISTERED_API_AGENT_TYPES.add(key)
+    else:
+        REGISTERED_CLI_AGENT_TYPES.add(key)
+
+
+def valid_agent_types() -> tuple[str, ...]:
+    """Return sorted tuple of all currently registered CLI and API agent types."""
+    return tuple(sorted(REGISTERED_CLI_AGENT_TYPES | REGISTERED_API_AGENT_TYPES))
+
+
+def _is_loopback_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    return (
+        low.startswith("http://127.0.0.1")
+        or low.startswith("http://localhost")
+        or low.startswith("http://[::1]")
+    )
 _BRANCH_PREFIX_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 DEFAULT_MODE_DEFAULTS: dict[str, tuple[str, int]] = {
     "ask": ("medium", 600),
@@ -128,6 +161,9 @@ class ProviderConfig:
     token_keychain: str = ""
     tea_login: str = ""
     tea_bin: str = "tea"
+    gh_auth: bool = False
+    gh_host: str = ""
+    gh_bin: str = "gh"
     draft_title_prefix: str = "WIP: "
 
 
@@ -155,24 +191,31 @@ class RepoConfig:
 
 @dataclass(frozen=True)
 class AgentConfig:
-    """Configuration for one headless CLI backend."""
+    """Configuration for one agent backend (headless CLI or direct HTTP API)."""
 
     name: str
-    bin: str
-    default_model: str
+    bin: str = ""
+    default_model: str = ""
     model_aliases: dict[str, str] = field(default_factory=dict)
     max_budget_usd: float | None = None
     extra_args: tuple[str, ...] = ()
+    type: str = ""
+    base_url: str = ""
+    api_key_env: str = ""
+    api_key_keychain: str = ""
+    max_tokens: int = 8192
+    max_turns: int = 30
+    command_timeout_sec: int = 120
+    extra_headers: dict[str, str] = field(default_factory=dict)
+    env: dict[str, str] = field(default_factory=dict)
 
+    @property
+    def effective_type(self) -> str:
+        return (self.type or self.name).strip().lower()
 
-@dataclass(frozen=True)
-class DashboardConfig:
-    """Built-in local HTTP task board dashboard settings."""
-
-    enabled: bool = False
-    host: str = "127.0.0.1"
-    port: int = 8765
-    cache_ttl_sec: int = 30
+    @property
+    def is_api_backend(self) -> bool:
+        return self.effective_type in REGISTERED_API_AGENT_TYPES
 
 
 DEFAULT_CI_AUTHORS: tuple[str, ...] = (
@@ -181,12 +224,21 @@ DEFAULT_CI_AUTHORS: tuple[str, ...] = (
     "ci-bot",
     "bot-ci",
     "gitea-actions",
+    "github-actions[bot]",
+    "github-actions",
     "drone",
 )
 DEFAULT_IGNORE_BODY_PATTERNS: tuple[str, ...] = (
     r"^/ci\b",
     r"^/retest\b",
     r"^/lgtm\b",
+)
+DEFAULT_GITHUB_NOTIFICATION_REASONS: tuple[str, ...] = (
+    "mention",
+    "review_requested",
+    "assign",
+    "author",
+    "comment",
 )
 
 
@@ -209,6 +261,9 @@ class InboxConfig:
     ci_authors: tuple[str, ...] = DEFAULT_CI_AUTHORS
     ignore_authors: tuple[str, ...] = ()
     ignore_body_patterns: tuple[str, ...] = DEFAULT_IGNORE_BODY_PATTERNS
+    github_global_notifications: bool = False
+    github_participating_only: bool = True
+    github_notification_reasons: tuple[str, ...] = DEFAULT_GITHUB_NOTIFICATION_REASONS
 
 
 @dataclass(frozen=True)
@@ -221,7 +276,6 @@ class AppConfig:
     agents: dict[str, AgentConfig]
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
     weixin: WeixinConfig | None = None
-    dashboard: DashboardConfig | None = None
     inbox: InboxConfig | None = None
 
     def get_mode_defaults(self, mode: str) -> ModeDefaultsConfig:
@@ -386,31 +440,6 @@ def _parse_weixin(raw_wx: Any, work_root: Path) -> WeixinConfig | None:
     )
 
 
-def _parse_dashboard(raw_dash: Any) -> DashboardConfig | None:
-    if raw_dash is None:
-        return None
-    if not isinstance(raw_dash, dict):
-        raise ConfigError("[dashboard] must be a table")
-    enabled = raw_dash.get("enabled", True)
-    if not isinstance(enabled, bool):
-        raise ConfigError("[dashboard].enabled must be a boolean")
-    host_raw = raw_dash.get("host", "127.0.0.1")
-    if not isinstance(host_raw, str) or not host_raw.strip():
-        raise ConfigError("[dashboard].host must be a non-empty string")
-    port = raw_dash.get("port", 8765)
-    if not isinstance(port, int) or isinstance(port, bool) or port < 0 or port > 65535:
-        raise ConfigError("[dashboard].port must be an integer 0..65535")
-    cache_ttl_sec = raw_dash.get("cache_ttl_sec", 30)
-    if not isinstance(cache_ttl_sec, int) or isinstance(cache_ttl_sec, bool) or cache_ttl_sec < 0:
-        raise ConfigError("[dashboard].cache_ttl_sec must be a non-negative integer")
-    return DashboardConfig(
-        enabled=enabled,
-        host=host_raw.strip(),
-        port=port,
-        cache_ttl_sec=cache_ttl_sec,
-    )
-
-
 def _parse_str_list(raw_inbox: dict[str, Any], key: str, default: tuple[str, ...]) -> tuple[str, ...]:
     val = raw_inbox.get(key)
     if val is None:
@@ -470,6 +499,13 @@ def _parse_inbox(raw_inbox: Any) -> InboxConfig | None:
         except re.error as exc:
             raise ConfigError(f"[inbox].ignore_body_patterns invalid regex '{pat}': {exc}") from exc
 
+    github_notification_reasons = tuple(
+        r.lower()
+        for r in _parse_str_list(
+            raw_inbox, "github_notification_reasons", DEFAULT_GITHUB_NOTIFICATION_REASONS
+        )
+    )
+
     return InboxConfig(
         enabled=enabled,
         poll_interval_sec=poll_interval_sec,
@@ -486,6 +522,13 @@ def _parse_inbox(raw_inbox: Any) -> InboxConfig | None:
         ci_authors=ci_authors,
         ignore_authors=ignore_authors,
         ignore_body_patterns=ignore_body_patterns,
+        github_global_notifications=_parse_bool_opt(
+            raw_inbox, "github_global_notifications", False
+        ),
+        github_participating_only=_parse_bool_opt(
+            raw_inbox, "github_participating_only", True
+        ),
+        github_notification_reasons=github_notification_reasons,
     )
 
 
@@ -677,13 +720,22 @@ def load_config(path: str | Path) -> AppConfig:
         token_keychain = str(pcfg.get("token_keychain", "")).strip()
         tea_login = str(pcfg.get("tea_login", "")).strip()
         tea_bin = str(pcfg.get("tea_bin", "tea")).strip() or "tea"
+        gh_auth = pcfg.get("gh_auth", False)
+        if not isinstance(gh_auth, bool):
+            raise ConfigError(f"[providers.{pname}].gh_auth must be a boolean")
+        gh_host = str(pcfg.get("gh_host", "")).strip()
+        gh_bin = str(pcfg.get("gh_bin", "gh")).strip() or "gh"
         if tea_login and ptype != "gitea":
             raise ConfigError(
                 f"[providers.{pname}].tea_login is only supported for type = 'gitea'"
             )
-        if not token_env and not token_keychain and not tea_login:
+        if (gh_auth or gh_host) and ptype != "github":
             raise ConfigError(
-                f"[providers.{pname}] must specify at least one of token_env, token_keychain, or tea_login"
+                f"[providers.{pname}].gh_auth is only supported for type = 'github'"
+            )
+        if not token_env and not token_keychain and not tea_login and not gh_auth:
+            raise ConfigError(
+                f"[providers.{pname}] must specify at least one of token_env, token_keychain, tea_login, or gh_auth"
             )
         draft_title_prefix = str(pcfg.get("draft_title_prefix", "WIP: "))
         providers[pname] = ProviderConfig(
@@ -695,6 +747,9 @@ def load_config(path: str | Path) -> AppConfig:
             token_keychain=token_keychain,
             tea_login=tea_login,
             tea_bin=tea_bin,
+            gh_auth=gh_auth,
+            gh_host=gh_host,
+            gh_bin=gh_bin,
             draft_title_prefix=draft_title_prefix,
         )
 
@@ -706,7 +761,17 @@ def load_config(path: str | Path) -> AppConfig:
     for aname, acfg in agents_raw.items():
         if not isinstance(acfg, dict):
             raise ConfigError(f"[agents.{aname}] must be a table")
-        bin_name = _require_non_empty_str(acfg, "bin", f"[agents.{aname}]")
+        agent_type = str(acfg.get("type", "")).strip().lower()
+        effective_type = agent_type or aname.lower()
+        if effective_type not in (REGISTERED_CLI_AGENT_TYPES | REGISTERED_API_AGENT_TYPES):
+            raise ConfigError(
+                f"[agents.{aname}].type '{effective_type}' must be one of {valid_agent_types()}"
+            )
+        is_api = effective_type in REGISTERED_API_AGENT_TYPES
+        if is_api:
+            bin_name = str(acfg.get("bin", "")).strip()
+        else:
+            bin_name = _require_non_empty_str(acfg, "bin", f"[agents.{aname}]")
         default_model = _require_non_empty_str(acfg, "default_model", f"[agents.{aname}]")
         aliases_raw = acfg.get("model_aliases", {})
         if not isinstance(aliases_raw, dict):
@@ -728,6 +793,51 @@ def load_config(path: str | Path) -> AppConfig:
             isinstance(x, str) for x in extra_args_raw
         ):
             raise ConfigError(f"[agents.{aname}].extra_args must be a list of strings")
+
+        base_url = str(acfg.get("base_url", "")).strip().rstrip("/")
+        if is_api and not base_url:
+            base_url = DEFAULT_API_BASE_URLS.get(effective_type, "")
+        api_key_env = str(acfg.get("api_key_env", "")).strip()
+        api_key_keychain = str(acfg.get("api_key_keychain", "")).strip()
+        if is_api and not api_key_env and not api_key_keychain and not _is_loopback_url(base_url):
+            raise ConfigError(
+                f"[agents.{aname}] (type='{effective_type}') must specify api_key_env or api_key_keychain"
+            )
+
+        max_tokens = acfg.get("max_tokens", 8192)
+        if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
+            raise ConfigError(f"[agents.{aname}].max_tokens must be a positive integer")
+
+        max_turns = acfg.get("max_turns", 30)
+        if not isinstance(max_turns, int) or isinstance(max_turns, bool) or max_turns <= 0:
+            raise ConfigError(f"[agents.{aname}].max_turns must be a positive integer")
+
+        command_timeout_sec = acfg.get("command_timeout_sec", 120)
+        if (
+            not isinstance(command_timeout_sec, int)
+            or isinstance(command_timeout_sec, bool)
+            or command_timeout_sec <= 0
+        ):
+            raise ConfigError(f"[agents.{aname}].command_timeout_sec must be a positive integer")
+
+        extra_headers_raw = acfg.get("extra_headers", {})
+        if not isinstance(extra_headers_raw, dict):
+            raise ConfigError(f"[agents.{aname}.extra_headers] must be a table")
+        extra_headers: dict[str, str] = {}
+        for k, v in extra_headers_raw.items():
+            if not isinstance(k, str) or not k.strip() or not isinstance(v, str):
+                raise ConfigError(f"[agents.{aname}.extra_headers.{k}] must map to a string")
+            extra_headers[k.strip()] = v
+
+        env_raw = acfg.get("env", {})
+        if not isinstance(env_raw, dict):
+            raise ConfigError(f"[agents.{aname}.env] must be a table")
+        env_map: dict[str, str] = {}
+        for k, v in env_raw.items():
+            if not isinstance(k, str) or not k.strip() or not isinstance(v, str):
+                raise ConfigError(f"[agents.{aname}.env.{k}] must map to a string")
+            env_map[k.strip()] = v
+
         agents[aname.lower()] = AgentConfig(
             name=aname.lower(),
             bin=bin_name,
@@ -735,6 +845,15 @@ def load_config(path: str | Path) -> AppConfig:
             model_aliases=aliases,
             max_budget_usd=float(max_budget) if max_budget is not None else None,
             extra_args=tuple(extra_args_raw),
+            type=agent_type,
+            base_url=base_url,
+            api_key_env=api_key_env,
+            api_key_keychain=api_key_keychain,
+            max_tokens=max_tokens,
+            max_turns=max_turns,
+            command_timeout_sec=command_timeout_sec,
+            extra_headers=extra_headers,
+            env=env_map,
         )
 
     if default_backend.lower() not in agents:
@@ -814,7 +933,6 @@ def load_config(path: str | Path) -> AppConfig:
 
     notifications = _parse_notifications(raw.get("notifications"))
     weixin = _parse_weixin(raw.get("weixin"), general.work_root)
-    dashboard = _parse_dashboard(raw.get("dashboard"))
     inbox = _parse_inbox(raw.get("inbox"))
 
     return AppConfig(
@@ -824,7 +942,6 @@ def load_config(path: str | Path) -> AppConfig:
         agents=agents,
         notifications=notifications,
         weixin=weixin,
-        dashboard=dashboard,
         inbox=inbox,
     )
 
@@ -861,7 +978,7 @@ def resolve_secret(*, env_var: str = "", keychain_service: str = "", label: str 
 
 
 def resolve_token(provider_cfg: ProviderConfig) -> str:
-    """Resolve provider access token from env, macOS Keychain, or tea login, failing fast."""
+    """Resolve provider access token from env, macOS Keychain, tea login, or gh CLI, failing fast."""
     if provider_cfg.token_env or provider_cfg.token_keychain:
         try:
             return resolve_secret(
@@ -870,7 +987,7 @@ def resolve_token(provider_cfg: ProviderConfig) -> str:
                 label=f"provider '{provider_cfg.name}'",
             )
         except ConfigError:
-            if not provider_cfg.tea_login:
+            if not provider_cfg.tea_login and not provider_cfg.gh_auth:
                 raise
 
     if provider_cfg.tea_login:
@@ -896,6 +1013,27 @@ def resolve_token(provider_cfg: ProviderConfig) -> str:
                 f"Failed to read credentials from tea login '{provider_cfg.tea_login}': {exc}"
             ) from exc
 
+    if provider_cfg.gh_auth:
+        cmd = [provider_cfg.gh_bin, "auth", "token"]
+        if provider_cfg.gh_host:
+            cmd.extend(["--hostname", provider_cfg.gh_host])
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except FileNotFoundError:
+            pass
+        except subprocess.SubprocessError as exc:
+            raise ConfigError(
+                f"Failed to read credentials from gh CLI '{provider_cfg.gh_bin}': {exc}"
+            ) from exc
+
     sources = []
     if provider_cfg.token_env:
         sources.append(f"env:${provider_cfg.token_env}")
@@ -903,6 +1041,9 @@ def resolve_token(provider_cfg: ProviderConfig) -> str:
         sources.append(f"keychain:{provider_cfg.token_keychain}")
     if provider_cfg.tea_login:
         sources.append(f"tea:{provider_cfg.tea_login}")
+    if provider_cfg.gh_auth:
+        host_s = f"@{provider_cfg.gh_host}" if provider_cfg.gh_host else ""
+        sources.append(f"gh:{provider_cfg.gh_bin}{host_s}")
     raise ConfigError(
         f"No access token found for provider '{provider_cfg.name}' (checked {', '.join(sources)})"
     )

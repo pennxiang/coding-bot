@@ -608,6 +608,6 @@ def format_board_text(snap: BoardSnapshot, *, max_per_bucket: int = 8) -> str:
             if it.blockers:
                 lines.append("  ↳ 卡点：" + " | ".join(it.blockers[:2]))
         if len(group) > max_per_bucket:
-            lines.append(f"  … 其余 {len(group) - max_per_bucket} 项请打开 Web 看板查看")
+            lines.append(f"  … 其余 {len(group) - max_per_bucket} 项请运行 coding-bot board 查看")
 
     return "\n".join(lines)

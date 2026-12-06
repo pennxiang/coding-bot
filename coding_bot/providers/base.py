@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from coding_bot.models import (
     CheckStatus,
     Comment,
+    ForgeNotification,
     IssueOrPR,
     PullReview,
     RemoteItemStatus,
@@ -99,4 +100,20 @@ class ForgeProvider(ABC):
 
     def list_commit_checks(self, repo_slug: str, commit_sha: str) -> list[CheckStatus]:
         """List latest CI check / commit statuses for a commit SHA."""
+        return []
+
+    def list_recent_review_comments(
+        self, repo_slug: str, since_iso: str, limit: int = 50
+    ) -> list[tuple[int, ReviewInlineComment]]:
+        """Return repository-wide PR inline review comments updated since `since_iso` as (pr_number, comment)."""
+        return []
+
+    def list_notifications(
+        self,
+        since_iso: str = "",
+        *,
+        participating: bool = True,
+        limit: int = 50,
+    ) -> list[ForgeNotification]:
+        """Return forge-wide inbox notifications (e.g., GitHub `/notifications`)."""
         return []

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,6 +15,7 @@ from coding_bot.config import ProviderConfig
 from coding_bot.models import (
     CheckStatus,
     Comment,
+    ForgeNotification,
     IssueOrPR,
     PullReview,
     RemoteItemStatus,
@@ -22,7 +24,30 @@ from coding_bot.models import (
 )
 from coding_bot.providers.base import ForgeProvider, ProviderError
 
-_ISSUE_NUM_RE = re.compile(r"/issues/(\d+)$")
+_ISSUE_NUM_RE = re.compile(r"/(?:issues|pulls)/(\d+)$")
+_TRANSIENT_MARKERS = (
+    "timeout",
+    "timed out",
+    "tls handshake",
+    "unexpected eof",
+    "eof",
+    "connection reset",
+    "connection refused",
+    "temporary failure",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "network error",
+)
+
+
+def _is_transient_github_error(exc: ProviderError) -> bool:
+    if exc.status_code in (429, 502, 503, 504):
+        return True
+    if exc.status_code is not None and 400 <= exc.status_code < 500:
+        return False
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_MARKERS)
 
 
 class GitHubProvider(ForgeProvider):
@@ -41,7 +66,35 @@ class GitHubProvider(ForgeProvider):
             url = f"{url}?{urllib.parse.urlencode(query)}"
         return url
 
+    def _web_base_url(self) -> str:
+        if self.base_url == "https://api.github.com":
+            return "https://github.com"
+        return re.sub(r"/api/v3$", "", self.base_url)
+
     def _request(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        query: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> Any:
+        retryable = method.upper() in ("GET", "PATCH", "PUT", "DELETE")
+        max_attempts = 3 if retryable else 1
+        last_exc: ProviderError | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return self._request_once(method, endpoint, query=query, payload=payload)
+            except ProviderError as exc:
+                last_exc = exc
+                if attempt < max_attempts and _is_transient_github_error(exc):
+                    time.sleep(1.5 * attempt)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    def _request_once(
         self,
         method: str,
         endpoint: str,
@@ -68,8 +121,13 @@ class GitHubProvider(ForgeProvider):
                 return json.loads(raw) if raw.strip() else None
         except urllib.error.HTTPError as exc:
             body_text = exc.read().decode("utf-8", errors="replace")
+            retry_after = ""
+            if exc.headers is not None:
+                ra = exc.headers.get("Retry-After")
+                if ra:
+                    retry_after = f" (Retry-After: {ra})"
             raise ProviderError(
-                f"GitHub API {method} {endpoint} failed ({exc.code}): {body_text[:300]}",
+                f"GitHub API {method} {endpoint} failed ({exc.code}){retry_after}: {body_text[:300]}",
                 status_code=exc.code,
             ) from exc
         except urllib.error.URLError as exc:
@@ -278,24 +336,31 @@ class GitHubProvider(ForgeProvider):
         return int(res["number"]), str(res.get("html_url") or "")
 
     def repo_clone_url(self, repo_slug: str) -> str:
-        if self.base_url == "https://api.github.com":
-            return f"https://github.com/{repo_slug}.git"
-        # Enterprise GitHub: strip /api/v3 if present
-        web_base = re.sub(r"/api/v3$", "", self.base_url)
-        return f"{web_base}/{repo_slug}.git"
+        return f"{self._web_base_url()}/{repo_slug}.git"
 
     def list_open_prs(self, repo_slug: str, limit: int = 50) -> list[IssueOrPR]:
         owner, repo = repo_slug.split("/", 1)
         per_page = max(1, min(limit, 100))
-        data = self._request(
-            "GET",
-            f"/repos/{owner}/{repo}/pulls",
-            query={"state": "open", "per_page": per_page},
-        )
+        max_pages = 4
+        seen_nums: set[int] = set()
         prs: list[IssueOrPR] = []
-        for item in data if isinstance(data, list) else []:
-            if isinstance(item, dict):
-                prs.append(self._parse_pr(repo_slug, item))
+        for page in range(1, max_pages + 1):
+            query: dict[str, Any] = {"state": "open", "per_page": per_page}
+            if page > 1:
+                query["page"] = page
+            data = self._request("GET", f"/repos/{owner}/{repo}/pulls", query=query)
+            batch = data if isinstance(data, list) else []
+            if not batch:
+                break
+            for item in batch:
+                if not isinstance(item, dict):
+                    continue
+                parsed = self._parse_pr(repo_slug, item)
+                if parsed.number > 0 and parsed.number not in seen_nums:
+                    seen_nums.add(parsed.number)
+                    prs.append(parsed)
+            if len(batch) < per_page:
+                break
         return prs
 
     def list_pr_reviews(self, repo_slug: str, pr_number: int) -> list[PullReview]:
@@ -366,9 +431,119 @@ class GitHubProvider(ForgeProvider):
                     body=body,
                     author=author,
                     html_url=str(item.get("html_url") or ""),
+                    review_id=str(item.get("pull_request_review_id") or review_id),
+                    created_at=str(item.get("created_at") or ""),
                 )
             )
         return comments
+
+    def list_recent_review_comments(
+        self, repo_slug: str, since_iso: str, limit: int = 50
+    ) -> list[tuple[int, ReviewInlineComment]]:
+        owner, repo = repo_slug.split("/", 1)
+        per_page = max(1, min(limit, 100))
+        max_pages = 5
+        seen_ids: set[str] = set()
+        results: list[tuple[int, ReviewInlineComment]] = []
+        for page in range(1, max_pages + 1):
+            query: dict[str, Any] = {"since": since_iso, "per_page": per_page}
+            if page > 1:
+                query["page"] = page
+            data = self._request("GET", f"/repos/{owner}/{repo}/pulls/comments", query=query)
+            batch = data if isinstance(data, list) else []
+            if not batch:
+                break
+            for item in batch:
+                if not isinstance(item, dict):
+                    continue
+                cid = str(item.get("id") or "").strip()
+                body = str(item.get("body") or "").strip()
+                if not cid or not body or cid in seen_ids:
+                    continue
+                pr_url = str(item.get("pull_request_url") or "")
+                m = _ISSUE_NUM_RE.search(pr_url)
+                if not m:
+                    continue
+                pr_num = int(m.group(1))
+                line: int | None = None
+                for lk in ("line", "original_line", "position"):
+                    lv = item.get(lk)
+                    if isinstance(lv, int) and lv > 0:
+                        line = lv
+                        break
+                author = str((item.get("user") or {}).get("login") or "").strip()
+                seen_ids.add(cid)
+                results.append(
+                    (
+                        pr_num,
+                        ReviewInlineComment(
+                            id=cid,
+                            path=str(item.get("path") or "").strip(),
+                            line=line,
+                            body=body,
+                            author=author,
+                            html_url=str(item.get("html_url") or ""),
+                            review_id=str(item.get("pull_request_review_id") or ""),
+                            created_at=str(item.get("created_at") or ""),
+                        ),
+                    )
+                )
+            if len(batch) < per_page:
+                break
+        return results
+
+    def list_notifications(
+        self,
+        since_iso: str = "",
+        *,
+        participating: bool = True,
+        limit: int = 50,
+    ) -> list[ForgeNotification]:
+        query: dict[str, Any] = {
+            "participating": "true" if participating else "false",
+            "per_page": max(1, min(limit, 50)),
+        }
+        if since_iso:
+            query["since"] = since_iso
+        data = self._request("GET", "/notifications", query=query)
+        web_base = self._web_base_url()
+        out: list[ForgeNotification] = []
+        for item in data if isinstance(data, list) else []:
+            if not isinstance(item, dict):
+                continue
+            nid = str(item.get("id") or "").strip()
+            if not nid:
+                continue
+            repo = item.get("repository") or {}
+            repo_slug = str(repo.get("full_name") or "").strip()
+            subject = item.get("subject") or {}
+            subj_type = str(subject.get("type") or "").strip()
+            subj_title = str(subject.get("title") or "").strip()
+            subj_url = str(subject.get("url") or "").strip()
+            num = 0
+            m = _ISSUE_NUM_RE.search(subj_url)
+            if m:
+                num = int(m.group(1))
+            html_url = ""
+            if repo_slug and num > 0:
+                kind_seg = "pull" if subj_type.lower() == "pullrequest" else "issues"
+                html_url = f"{web_base}/{repo_slug}/{kind_seg}/{num}"
+            elif repo_slug:
+                html_url = str(repo.get("html_url") or f"{web_base}/{repo_slug}")
+            out.append(
+                ForgeNotification(
+                    id=nid,
+                    reason=str(item.get("reason") or "").strip().lower(),
+                    repo_slug=repo_slug,
+                    subject_type=subj_type,
+                    subject_number=num,
+                    subject_title=subj_title,
+                    html_url=html_url,
+                    updated_at=str(item.get("updated_at") or ""),
+                    unread=bool(item.get("unread", True)),
+                )
+            )
+        return out
 
     def list_commit_checks(self, repo_slug: str, commit_sha: str) -> list[CheckStatus]:
         if not commit_sha:
@@ -391,12 +566,17 @@ class GitHubProvider(ForgeProvider):
                     mapped = "pending"
                 elif concl in ("success", "neutral", "skipped"):
                     mapped = "success"
+                elif concl in ("cancelled", "stale"):
+                    mapped = "cancelled"
                 else:
                     mapped = "failure"
+                output_obj = cr.get("output") if isinstance(cr.get("output"), dict) else {}
+                out_title = str(output_obj.get("title") or "").strip()
+                desc = out_title or concl or status_val
                 seen_ctx[name] = CheckStatus(
                     context=name,
                     state=mapped,
-                    description=concl or status_val,
+                    description=desc,
                     target_url=str(cr.get("html_url") or ""),
                 )
         except ProviderError:

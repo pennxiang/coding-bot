@@ -320,6 +320,79 @@ slug = "org/repo"
             with self.assertRaises(ConfigError):
                 load_config(p)
 
+    def test_github_gh_auth_and_api_agent_config_validation(self) -> None:
+        toml_text = """
+[general]
+triggers = ["@coding-bot"]
+reply_marker = "<!-- coding-bot -->"
+default_backend = "openai"
+default_effort = "high"
+work_root = "~/.coding-bot"
+
+[inbox]
+enabled = true
+github_global_notifications = true
+github_notification_reasons = ["mention", "review_requested"]
+
+[providers.gh]
+type = "github"
+base_url = "https://api.github.com"
+allowed_users = ["alice"]
+gh_auth = true
+gh_host = "github.com"
+
+[agents.openai]
+type = "openai_api"
+base_url = "https://api.example.com/v1"
+api_key_env = "OPENAI_API_KEY"
+default_model = "gpt-4.1"
+max_tokens = 4096
+max_turns = 20
+
+[agents.openai.extra_headers]
+X-Workspace = "demo"
+
+[agents.claude_api]
+type = "claude"
+bin = "claude"
+default_model = "sonnet"
+api_key_env = "ANTHROPIC_API_KEY"
+base_url = "https://proxy.example.com"
+
+[[repos]]
+provider = "gh"
+slug = "alice/demo"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cfg.toml"
+            p.write_text(toml_text, encoding="utf-8")
+            cfg = load_config(p)
+            self.assertTrue(cfg.providers["gh"].gh_auth)
+            self.assertEqual(cfg.providers["gh"].gh_host, "github.com")
+            assert cfg.inbox is not None
+            self.assertTrue(cfg.inbox.github_global_notifications)
+            self.assertEqual(cfg.inbox.github_notification_reasons, ("mention", "review_requested"))
+            oai = cfg.agents["openai"]
+            self.assertTrue(oai.is_api_backend)
+            self.assertEqual(oai.effective_type, "openai_api")
+            self.assertEqual(oai.max_tokens, 4096)
+            self.assertEqual(oai.extra_headers, {"X-Workspace": "demo"})
+            self.assertEqual(cfg.agents["claude_api"].effective_type, "claude")
+
+            fake_proc = mock.Mock(returncode=0, stdout="gho_test_token_123\n", stderr="")
+            with mock.patch("subprocess.run", return_value=fake_proc) as run_mock:
+                self.assertEqual(resolve_token(cfg.providers["gh"]), "gho_test_token_123")
+                self.assertEqual(
+                    run_mock.call_args[0][0],
+                    ["gh", "auth", "token", "--hostname", "github.com"],
+                )
+
+            # Remote API backend without api_key_env/keychain fails fast
+            bad_toml = toml_text.replace('api_key_env = "OPENAI_API_KEY"', "")
+            p.write_text(bad_toml, encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(p)
+
 
 if __name__ == "__main__":
     unittest.main()

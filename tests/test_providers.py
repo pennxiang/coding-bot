@@ -338,6 +338,115 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(checks[0].context, "jenkins/unit")
         self.assertEqual(checks[0].state, "failure")
 
+    def test_github_open_prs_review_comments_notifications_and_check_runs(self) -> None:
+        cfg = ProviderConfig(
+            name="gh",
+            type="github",
+            base_url="https://api.github.com",
+            allowed_users=("alice",),
+            gh_auth=True,
+        )
+        provider = GitHubProvider(cfg, "gho-tok")
+
+        def fake_urlopen(req, timeout=20):
+            url = req.full_url
+            if "/pulls?state=open" in url:
+                return _FakeResp(
+                    [
+                        {
+                            "number": 12,
+                            "title": "Add GitHub inbox support",
+                            "body": "",
+                            "state": "open",
+                            "html_url": "https://github.com/org/repo/pull/12",
+                            "user": {"login": "alice"},
+                            "assignees": [{"login": "alice"}],
+                            "requested_reviewers": [{"login": "bob"}],
+                            "head": {"ref": "feat/gh", "sha": "sha123"},
+                            "base": {"ref": "main", "sha": "base456"},
+                            "updated_at": "2026-12-05T03:00:00Z",
+                        }
+                    ]
+                )
+            if "/pulls/comments?since=" in url:
+                return _FakeResp(
+                    [
+                        {
+                            "id": 701,
+                            "pull_request_url": "https://api.github.com/repos/org/repo/pulls/12",
+                            "pull_request_review_id": 88,
+                            "path": "coding_bot/inbox.py",
+                            "line": 42,
+                            "body": "Good catch, let's guard empty lists",
+                            "user": {"login": "bob"},
+                            "html_url": "https://github.com/org/repo/pull/12#discussion_r701",
+                            "created_at": "2026-12-05T03:05:00Z",
+                        }
+                    ]
+                )
+            if "/notifications?" in url:
+                return _FakeResp(
+                    [
+                        {
+                            "id": "n-1",
+                            "reason": "mention",
+                            "unread": True,
+                            "updated_at": "2026-12-05T03:10:00Z",
+                            "repository": {
+                                "full_name": "other-org/oss-lib",
+                                "html_url": "https://github.com/other-org/oss-lib",
+                            },
+                            "subject": {
+                                "type": "PullRequest",
+                                "title": "Fix memory leak",
+                                "url": "https://api.github.com/repos/other-org/oss-lib/pulls/99",
+                            },
+                        }
+                    ]
+                )
+            if "/commits/sha123/check-runs" in url:
+                return _FakeResp(
+                    {
+                        "check_runs": [
+                            {
+                                "name": "pytest",
+                                "status": "completed",
+                                "conclusion": "failure",
+                                "output": {"title": "2 tests failed"},
+                                "html_url": "https://github.com/org/repo/runs/1",
+                            },
+                            {
+                                "name": "old-job",
+                                "status": "completed",
+                                "conclusion": "cancelled",
+                                "html_url": "https://github.com/org/repo/runs/2",
+                            },
+                        ]
+                    }
+                )
+            if "/commits/sha123/status" in url:
+                return _FakeResp({"statuses": []})
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            prs = provider.list_open_prs("org/repo")
+            rcs = provider.list_recent_review_comments("org/repo", "2026-12-05T00:00:00Z")
+            notifs = provider.list_notifications("2026-12-05T00:00:00Z")
+            checks = provider.list_commit_checks("org/repo", "sha123")
+
+        self.assertEqual(len(prs), 1)
+        self.assertEqual(prs[0].requested_reviewers, ("bob",))
+        self.assertEqual(len(rcs), 1)
+        self.assertEqual(rcs[0][0], 12)
+        self.assertEqual(rcs[0][1].review_id, "88")
+        self.assertEqual(len(notifs), 1)
+        self.assertEqual(notifs[0].html_url, "https://github.com/other-org/oss-lib/pull/99")
+        self.assertEqual(notifs[0].subject_number, 99)
+        by_ctx = {c.context: c for c in checks}
+        self.assertEqual(by_ctx["pytest"].state, "failure")
+        self.assertEqual(by_ctx["pytest"].description, "2 tests failed")
+        self.assertEqual(by_ctx["old-job"].state, "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()

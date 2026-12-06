@@ -1,6 +1,6 @@
 # coding-bot
 
-Personal 24/7 Git coding agent daemon (zero external Python dependencies, Python 3.11+). Polls Gitea (including older versions via REST API v1 and subpath URLs like `/gitea`) and GitHub, filters strictly by whitelisted username + customizable trigger prefix (e.g., `@coding-bot`), and drives official headless CLIs (`agy`, `claude`, `codex`) inside isolated `git worktree` sandboxes.
+Personal 24/7 Git coding agent daemon (zero external Python dependencies, Python 3.11+). Polls Gitea (including older versions via REST API v1 and subpath URLs like `/gitea`) and GitHub (PAT or `gh auth token`), filters strictly by whitelisted username + customizable trigger prefix (e.g., `@coding-bot`), and drives either official headless CLIs (`agy`, `claude`, `codex`, with optional API key/`base_url` injection) or built-in zero-dependency HTTP API agent runners (`openai_api` / `anthropic_api` — OpenAI, Anthropic, DeepSeek, Qwen, OpenRouter, LiteLLM, vLLM, plus an extensible `register_runner_type()` plugin hook) inside isolated `git worktree` sandboxes.
 
 ## Key Capabilities
 
@@ -14,8 +14,9 @@ Personal 24/7 Git coding agent daemon (zero external Python dependencies, Python
 - **Post-push hooks & Phase-2 automation**: Supports declarative `post_push_cmd` / `post_push_comment` per repository plus dynamic agentic `post_push_task` turns executed on the clean, already-pushed `HEAD` before worktree cleanup (ideal for commit-bound review evidence upload, PR body refresh, or `/ci build` triggers).
 - **Out-of-band progress & quota guard**: Keeps Gitea/GitHub threads clean (placeholder + final result only) while streaming live status cards via Telegram Bot (`editMessageText` in place) or Webhook, tracking daily token usage, enforcing optional daily circuit breakers, and querying/alerting on `agy usage --json`.
 - **Personal WeChat ClawBot (`[weixin]`, zero dependencies)**: Native Python stdlib client for Tencent's iLink Bot protocol (`coding-bot weixin-login` QR scan) supporting bidirectional WeChat DM commands (`status`, `board` / `看板`, `inbox` / `消息`, `usage`, `cancel`, `<repo> #<num> ...`), pure natural-language read-only assistant mode with multi-turn session TTL (`new` to reset), and best-effort completion alerts.
-- **High-Signal Forge Inbox Watcher (`[inbox]`, zero tokens)**: Filters out noisy Gitea/GitHub notifications and pushes only high-signal events relevant to you (your PRs/Issues, assigned, requested reviews, bot-touched items, and `@mentions`) — aggregating PR review summaries + inline diff comments into one card, pushing CI failures immediately (both Commit Status and Jenkins/CI bot comments), debouncing all-pass CI summaries, and supporting history recall via WeChat `消息`/`inbox` or `coding-bot inbox`.
-- **Built-in Task Board & Web Dashboard (`[dashboard]`, zero dependencies)**: Aggregates SQLite task history with live Gitea/GitHub Issue/PR status (`open`/`merged`/`closed`), merge conflicts, CI check runs / commit statuses, and review states (`APPROVED` / `REQUEST_CHANGES`) to pinpoint exactly where every item is blocked. Viewable via local Web UI (`http://127.0.0.1:8765`, embedded in `run` or standalone `coding-bot dashboard`), CLI (`coding-bot board [--json]`), or WeChat (`board` / `看板`).
+- **High-Signal Forge Inbox Watcher (`[inbox]`, zero tokens)**: Filters out noisy Gitea/GitHub notifications and pushes only high-signal events relevant to you (your PRs/Issues, assigned, requested reviews, bot-touched items, and `@mentions`) — aggregating PR review summaries + inline diff comments into one card, capturing GitHub standalone PR inline replies & optional cross-repo GitHub `/notifications`, pushing CI failures immediately (Commit Status, GitHub Check Runs, and Jenkins/GitHub Actions bot comments), debouncing all-pass CI summaries, and supporting history recall via WeChat `消息`/`inbox` or `coding-bot inbox`.
+- **Built-in Task Board (zero dependencies)**: Aggregates SQLite task history with live Gitea/GitHub Issue/PR status (`open`/`merged`/`closed`), merge conflicts, CI check runs / commit statuses, and review states (`APPROVED` / `REQUEST_CHANGES`) to pinpoint exactly where every item is blocked. Viewable via CLI (`coding-bot board [--json]`) or WeChat (`board` / `看板`).
+- **Dual-Mode Agent Backends & Extensible Runner Registry**: Run official CLIs (`agy`, `claude`, `codex`, with optional `api_key_env`/`base_url`/`env` injection) or built-in zero-dependency HTTP API runners (`type = "openai_api"` / `type = "anthropic_api"`) with sandboxed read/write tools, local session resume, and token accounting. Downstream forks can plug in custom harnesses via `register_runner_type()`.
 
 ## Trigger Syntax
 
@@ -53,11 +54,11 @@ Examples (with `triggers = ["@coding-bot"]`, customizable to any prefix in `conf
    python3 -m coding_bot check-config --config config.toml
    python3 -m coding_bot doctor --config config.toml
    ```
-4. Test a single poll, view the task board, or run a manual GC pass:
+4. Test a single poll, view the task board or inbox, or run a manual GC pass:
    ```bash
    python3 -m coding_bot -v poll-once --config config.toml
    python3 -m coding_bot board --config config.toml
-   python3 -m coding_bot dashboard --config config.toml --port 8765
+   python3 -m coding_bot inbox --config config.toml --poll
    python3 -m coding_bot gc --config config.toml
    ```
 5. Run 24/7 via macOS `launchd` LaunchAgent or detached `tmux`:

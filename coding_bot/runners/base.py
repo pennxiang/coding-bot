@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Callable
 
-from coding_bot.config import AgentConfig
+from coding_bot.config import AgentConfig, ConfigError, resolve_secret
 from coding_bot.models import AgentResult
 
 _RETRY_AFTER_MS_RE = re.compile(r"retry[_-]?after[_-]?ms[\"'\s:=]+(\d+)", re.IGNORECASE)
@@ -167,6 +167,24 @@ class AgentRunner(ABC):
         """Return resolved binary path if installed on PATH, else None."""
         return shutil.which(self.cfg.bin)
 
+    def build_env(self) -> dict[str, str] | None:
+        """Return optional subprocess environment overrides (custom env / API key / base_url)."""
+        if not self.cfg.env and not self.cfg.api_key_env and not self.cfg.api_key_keychain and not self.cfg.base_url:
+            return None
+        env = dict(os.environ)
+        env.update(self.cfg.env)
+        return env
+
+    def resolve_api_key(self) -> str:
+        """Resolve configured API key from env or macOS Keychain (returns '' if none configured)."""
+        if not self.cfg.api_key_env and not self.cfg.api_key_keychain:
+            return ""
+        return resolve_secret(
+            env_var=self.cfg.api_key_env,
+            keychain_service=self.cfg.api_key_keychain,
+            label=f"agent '{self.cfg.name}'",
+        )
+
     @abstractmethod
     def build_command(
         self,
@@ -242,9 +260,27 @@ class AgentRunner(ABC):
 
         started = time.monotonic()
         try:
+            proc_env = self.build_env()
+        except ConfigError as exc:
+            elapsed = time.monotonic() - started
+            return AgentResult(
+                success=False,
+                text="",
+                structured_json=None,
+                exit_code=-1,
+                elapsed_sec=elapsed,
+                raw_log_path=str(log_path),
+                error_message=str(exc),
+                backend=self.cfg.name,
+                model_id=model_id,
+                effort=effort,
+                error_category="auth",
+            )
+        try:
             proc = subprocess.Popen(
                 argv,
                 cwd=str(worktree_path),
+                env=proc_env,
                 stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

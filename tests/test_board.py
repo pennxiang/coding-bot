@@ -1,4 +1,4 @@
-"""Unit tests for the task board aggregator, live forge status queries, and Web dashboard."""
+"""Unit tests for the task board aggregator, live forge status queries, and WeChat board."""
 
 from __future__ import annotations
 
@@ -14,15 +14,11 @@ from coding_bot.board import BoardService, compute_remote_blockers, format_board
 from coding_bot.config import (
     AgentConfig,
     AppConfig,
-    ConfigError,
-    DashboardConfig,
     GeneralConfig,
     ProviderConfig,
     RepoConfig,
-    load_config,
 )
 from coding_bot.daemon import CodingBotDaemon
-from coding_bot.dashboard import DashboardServer
 from coding_bot.models import CheckStatus, RemoteItemStatus, ReviewSummary, TaskRecord
 from coding_bot.providers.base import ForgeProvider, ProviderError
 from coding_bot.providers.gitea import GiteaProvider
@@ -102,7 +98,6 @@ def _make_config(tmp_dir: Path) -> AppConfig:
         agents={
             "agy": AgentConfig(name="agy", bin="agy", default_model="neon"),
         },
-        dashboard=DashboardConfig(enabled=True, host="127.0.0.1", port=0, cache_ttl_sec=60),
     )
 
 
@@ -350,8 +345,8 @@ class TestProviderRemoteStatus(unittest.TestCase):
             self.assertEqual(plain_issue.title, "Plain issue")
 
 
-class TestBoardServiceAndDashboard(unittest.TestCase):
-    def test_board_grouping_blockers_caching_and_dashboard_http(self) -> None:
+class TestBoardService(unittest.TestCase):
+    def test_board_grouping_blockers_and_caching(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = _make_config(root)
@@ -510,77 +505,11 @@ class TestBoardServiceAndDashboard(unittest.TestCase):
                 self.assertIn("lib#5[open]", txt)
                 snap_all = board.get_snapshot(days=0)
                 self.assertIn("全部历史", format_board_text(snap_all))
-
-                # Verify DashboardServer routing, JSON API, log tail, and path-traversal guard.
-                logs_dir = root / "logs"
-                logs_dir.mkdir(parents=True, exist_ok=True)
-                (logs_dir / "job-active.log").write_text("line1\nline2\nline3\n", encoding="utf-8")
-
-                server = DashboardServer(
-                    board_service=board, logs_dir=logs_dir, host="127.0.0.1", port=8765
-                )
-                code, body_bytes, ctype = server.dispatch_request("/")
-                self.assertEqual(code, 200)
-                self.assertIn("text/html", ctype)
-                self.assertIn("任务看板", body_bytes.decode("utf-8"))
-
-                code, body_bytes, ctype = server.dispatch_request("/api/board?days=14")
-                self.assertEqual(code, 200)
-                self.assertIn("application/json", ctype)
-                data = json.loads(body_bytes.decode("utf-8"))
-                self.assertEqual(data["counts"]["blocked"], 1)
-                self.assertEqual(len(data["items"]), 4)
-
-                code, body_bytes, _ = server.dispatch_request("/api/logs/job-active?lines=2")
-                self.assertEqual(code, 200)
-                self.assertEqual(body_bytes.decode("utf-8"), "line2\nline3")
-
-                code, _, _ = server.dispatch_request("/api/logs/..%2F..%2Fetc%2Fpasswd")
-                self.assertIn(code, (400, 403))
-
-                code, _, _ = server.dispatch_request("/api/unknown")
-                self.assertEqual(code, 404)
             finally:
                 store.close()
 
 
-class TestDashboardConfigAndWeixinBoard(unittest.TestCase):
-    def test_dashboard_config_validation(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "cfg.toml"
-            p.write_text(
-                """
-[general]
-triggers = ["@bot"]
-reply_marker = "<!-- coding-bot -->"
-default_backend = "agy"
-default_effort = "high"
-work_root = "~/.coding-bot"
-
-[dashboard]
-enabled = true
-host = "127.0.0.1"
-port = 99999
-
-[providers.g]
-type = "gitea"
-base_url = "https://gitea.example.com"
-allowed_users = ["alice"]
-token_env = "TOK"
-
-[[repos]]
-provider = "g"
-slug = "org/app"
-
-[agents.agy]
-bin = "agy"
-default_model = "neon"
-""",
-                encoding="utf-8",
-            )
-            with self.assertRaises(ConfigError):
-                load_config(p)
-
+class TestWeixinBoard(unittest.TestCase):
     def test_weixin_board_command(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -629,7 +558,7 @@ default_model = "neon"
                 self.assertIn("TestBot 任务看板", reply)
                 self.assertIn("app #77", reply)
                 self.assertIn("等待 Review", reply)
-                self.assertIn("本地 Web 看板", reply)
+                self.assertNotIn("本地 Web 看板", reply)
             finally:
                 daemon.stop()
 

@@ -13,9 +13,8 @@ import sys
 from pathlib import Path
 
 from coding_bot.board import BoardService, format_board_text, snapshot_to_dict
-from coding_bot.config import AppConfig, ConfigError, load_config, resolve_token
+from coding_bot.config import AppConfig, ConfigError, load_config, resolve_secret, resolve_token
 from coding_bot.daemon import CodingBotDaemon
-from coding_bot.dashboard import DashboardServer
 from coding_bot.inbox import format_inbox_history_text
 from coding_bot.models import Comment
 from coding_bot.notifier import NullNotifier, ProgressSnapshot, create_notifier
@@ -75,13 +74,6 @@ def _cmd_check_config(args: argparse.Namespace) -> int:
     if cfg.weixin is not None:
         wx_state = "enabled" if cfg.weixin.enabled else "disabled"
         print(f"WeChat ClawBot: {wx_state} (credentials={cfg.weixin.credentials_path})")
-    if cfg.dashboard is not None:
-        dash_state = "enabled" if cfg.dashboard.enabled else "disabled"
-        print(
-            f"Dashboard: {dash_state} "
-            f"(http://{cfg.dashboard.host}:{cfg.dashboard.port}, "
-            f"cache_ttl={cfg.dashboard.cache_ttl_sec}s)"
-        )
     if cfg.inbox is not None:
         inbox_state = "enabled" if cfg.inbox.enabled else "disabled"
         print(
@@ -141,10 +133,39 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         ok = False
 
     for aname, acfg in cfg.agents.items():
-        path = shutil.which(acfg.bin)
-        print(f"agent[{aname}] ({acfg.bin}): {path or 'MISSING'}")
-        if not path:
-            ok = False
+        if acfg.is_api_backend:
+            if acfg.api_key_env or acfg.api_key_keychain:
+                try:
+                    resolve_secret(
+                        env_var=acfg.api_key_env,
+                        keychain_service=acfg.api_key_keychain,
+                        label=f"agent '{aname}'",
+                    )
+                    print(f"agent[{aname}] ({acfg.effective_type} @ {acfg.base_url}): OK")
+                except ConfigError as exc:
+                    print(f"agent[{aname}] ({acfg.effective_type}): FAILED ({exc})")
+                    ok = False
+            else:
+                print(f"agent[{aname}] ({acfg.effective_type} @ {acfg.base_url}): OK (no key required)")
+        else:
+            path = shutil.which(acfg.bin)
+            if not path:
+                print(f"agent[{aname}] ({acfg.bin}): MISSING")
+                ok = False
+                continue
+            if acfg.api_key_env or acfg.api_key_keychain:
+                try:
+                    resolve_secret(
+                        env_var=acfg.api_key_env,
+                        keychain_service=acfg.api_key_keychain,
+                        label=f"agent '{aname}'",
+                    )
+                    print(f"agent[{aname}] ({acfg.bin}, api_key): {path}")
+                except ConfigError as exc:
+                    print(f"agent[{aname}] ({acfg.bin}): FAILED ({exc})")
+                    ok = False
+            else:
+                print(f"agent[{aname}] ({acfg.bin}): {path}")
 
     for pname, pcfg in cfg.providers.items():
         if pcfg.tea_login:
@@ -153,11 +174,17 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             if not tea_path:
                 ok = False
                 continue
+        if pcfg.gh_auth:
+            gh_path = shutil.which(pcfg.gh_bin)
+            print(f"provider[{pname}] gh ({pcfg.gh_bin}): {gh_path or 'MISSING'}")
+            if not gh_path:
+                ok = False
+                continue
         try:
             tok = resolve_token(pcfg)
             provider = create_provider(pcfg, tok)
             user = provider.check_auth()
-            via = f", tea:{pcfg.tea_login}" if pcfg.tea_login else ""
+            via = f", tea:{pcfg.tea_login}" if pcfg.tea_login else (", gh" if pcfg.gh_auth else "")
             print(f"provider[{pname}] ({pcfg.type}{via} @ {pcfg.base_url}): OK as @{user}")
         except Exception as exc:
             print(f"provider[{pname}]: FAILED ({exc})")
@@ -275,46 +302,6 @@ def _cmd_board(args: argparse.Namespace) -> int:
             print(json.dumps(snapshot_to_dict(snap), ensure_ascii=False, indent=2))
         else:
             print(format_board_text(snap, max_per_bucket=args.limit))
-    finally:
-        store.close()
-    return 0
-
-
-def _cmd_dashboard(args: argparse.Namespace) -> int:
-    cfg = load_config(args.config)
-    store = StateStore(cfg.general.work_root / "state.db")
-    providers = _build_providers_best_effort(cfg)
-    ttl = float(cfg.dashboard.cache_ttl_sec) if cfg.dashboard is not None else 30.0
-    host = args.host or (cfg.dashboard.host if cfg.dashboard is not None else "127.0.0.1")
-    port = (
-        args.port
-        if args.port is not None
-        else (cfg.dashboard.port if cfg.dashboard is not None else 8765)
-    )
-    board = BoardService(
-        config=cfg,
-        store=store,
-        providers=providers,  # type: ignore[arg-type]
-        cache_ttl_sec=ttl,
-    )
-    server = DashboardServer(
-        board_service=board,
-        logs_dir=cfg.general.work_root / "logs",
-        host=host,
-        port=port,
-    )
-
-    def _on_signal(signum: int, _frame: object) -> None:
-        logging.getLogger("coding_bot.cli").info(
-            "Received signal %d, stopping dashboard...", signum
-        )
-        server.stop()
-
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
-    print(f"coding-bot Web Dashboard listening on http://{host}:{port}")
-    try:
-        server.serve_forever()
     finally:
         store.close()
     return 0
@@ -792,11 +779,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_inbox.add_argument("--poll", action="store_true", help="Run one inbox PR/review/CI poll pass now")
     p_inbox.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
-    p_dash = sub.add_parser("dashboard", help="Run standalone local HTTP Web task board")
-    p_dash.add_argument("--config", default=str(Path("config.toml")), help="Path to config.toml")
-    p_dash.add_argument("--host", default="", help="Bind host (overrides [dashboard].host)")
-    p_dash.add_argument("--port", type=int, default=None, help="Bind port (overrides [dashboard].port)")
-
     p_parse = sub.add_parser("parse", help="Test parsing a comment locally")
     p_parse.add_argument("--config", default="config.toml", help="Path to config.toml")
     p_parse.add_argument("--repo", required=True, help="Repo slug or provider:slug")
@@ -838,8 +820,6 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_board(args)
         if args.command == "inbox":
             return _cmd_inbox(args)
-        if args.command == "dashboard":
-            return _cmd_dashboard(args)
         if args.command == "test-notify":
             return _cmd_test_notify(args)
         if args.command == "weixin-login":

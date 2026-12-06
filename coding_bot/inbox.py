@@ -50,6 +50,7 @@ _CI_PENDING_RE = re.compile(
 _FAILED_STATES = frozenset({"failure", "error", "timed_out", "action_required"})
 _PENDING_STATES = frozenset({"pending", "queued", "in_progress"})
 _PASSED_STATES = frozenset({"success", "neutral", "skipped"})
+_IGNORED_CHECK_STATES = frozenset({"cancelled", "stale"})
 
 _EVENT_LABELS = FORGE_EVENT_LABELS
 
@@ -381,7 +382,7 @@ class InboxWatcher:
         return None
 
     def poll_once(self) -> int:
-        """Scan open PRs across all repos for new PR reviews, review requests, and CI transitions."""
+        """Scan open PRs across all repos (plus optional GitHub global notifications)."""
         if not self.inbox_cfg.enabled:
             return 0
         total_emitted = 0
@@ -390,6 +391,11 @@ class InboxWatcher:
                 total_emitted += self._poll_repo_prs(repo_cfg)
             except Exception as exc:
                 logger.warning("Inbox PR poll failed for %s: %s", repo_cfg.repo_key, exc)
+        if self.inbox_cfg.github_global_notifications:
+            try:
+                total_emitted += self._poll_github_notifications()
+            except Exception as exc:
+                logger.warning("Inbox GitHub global notifications poll failed: %s", exc)
         return total_emitted
 
     def _poll_repo_prs(self, repo_cfg: RepoConfig) -> int:
@@ -437,6 +443,11 @@ class InboxWatcher:
                     repo_cfg, provider, pr, is_baseline=is_baseline
                 )
 
+        if self.inbox_cfg.notify_reviews or self.inbox_cfg.notify_mentions:
+            emitted += self._poll_repo_review_comments(
+                repo_cfg, provider_cfg, provider, watch_users, touched=touched, is_baseline=is_baseline
+            )
+
         if is_baseline:
             self.store.set_kv(baseline_kv_key, utc_now_iso())
             logger.info(
@@ -444,6 +455,185 @@ class InboxWatcher:
                 repo_key,
                 len(open_prs),
             )
+        return emitted
+
+    def _poll_repo_review_comments(
+        self,
+        repo_cfg: RepoConfig,
+        provider_cfg: ProviderConfig,
+        provider: ForgeProvider,
+        watch_users: frozenset[str],
+        *,
+        touched: set[int],
+        is_baseline: bool,
+    ) -> int:
+        """Capture standalone PR inline review replies (GitHub `/pulls/comments`) not in `/issues/comments`."""
+        repo_key = repo_cfg.repo_key
+        cursor_key = f"inbox_review_comment_cursor:{repo_key}"
+        saved = self.store.get_kv(cursor_key)
+        if saved is None:
+            self.store.set_kv(cursor_key, utc_now_iso())
+            return 0
+        cursor_iso = saved[0]
+        try:
+            recent = provider.list_recent_review_comments(repo_cfg.slug, cursor_iso, limit=50)
+        except ProviderError as exc:
+            logger.debug("Inbox list_recent_review_comments failed for %s: %s", repo_key, exc)
+            return 0
+        if not recent:
+            return 0
+
+        emitted = 0
+        max_ts = cursor_iso
+        repo_short = repo_cfg.slug.rsplit("/", 1)[-1]
+        for pr_num, rc in recent:
+            if rc.created_at and rc.created_at > max_ts:
+                max_ts = rc.created_at
+            if is_baseline:
+                continue
+            author_low = rc.author.strip().lower()
+            if not author_low or author_low in watch_users or author_low in self._ignore_authors_lower:
+                continue
+            if is_bot_reply(rc.body, self.config.general.reply_marker):
+                continue
+            if self._is_ignored_body(rc.body):
+                continue
+            # Avoid duplicating comments already bundled inside a PullReview notification.
+            if rc.review_id and self.store.is_inbox_seen(f"review:{repo_key}:{pr_num}:{rc.review_id}"):
+                continue
+            dedupe_key = f"review_comment:{repo_key}:{rc.id}"
+            if self.store.is_inbox_seen(dedupe_key):
+                continue
+
+            mentioned = self._mentions_any(rc.body, watch_users)
+            item = self._get_item_cached(repo_cfg, provider, pr_num)
+            relevant = (
+                self._is_item_relevant(repo_key, item, watch_users, touched=touched)
+                if item is not None
+                else False
+            )
+            if not (mentioned and self.inbox_cfg.notify_mentions) and not (
+                relevant and self.inbox_cfg.notify_reviews
+            ):
+                continue
+
+            loc = rc.path.rsplit("/", 1)[-1] if rc.path else "file"
+            if rc.line:
+                loc = f"{loc}:{rc.line}"
+            snippet = _clean_snippet(rc.body, max_len=240)
+            if not snippet:
+                continue
+            ev_type = "mention" if mentioned and self.inbox_cfg.notify_mentions else "review_comment"
+            ev = ForgeEvent(
+                event_type=ev_type,
+                repo_key=repo_key,
+                repo_slug=repo_cfg.slug,
+                issue_number=pr_num,
+                is_pr=True,
+                item_title=item.title if item is not None else "",
+                author=rc.author,
+                summary=f"行内回复（{loc}）：{snippet}",
+                html_url=rc.html_url or (item.html_url if item is not None else ""),
+                action_hint=f"{repo_short} #{pr_num} fix 根据 review 意见修改",
+                dedupe_key=dedupe_key,
+                created_at=rc.created_at or utc_now_iso(),
+            )
+            if self._emit_event(ev, notify=True):
+                emitted += 1
+
+        if max_ts != cursor_iso:
+            self.store.set_kv(cursor_key, max_ts)
+        return emitted
+
+    def _poll_github_notifications(self) -> int:
+        """Poll GitHub `/notifications` across all repos for high-signal reasons without duplicating watched repos."""
+        allowed_reasons = frozenset(r.lower() for r in self.inbox_cfg.github_notification_reasons)
+        if not allowed_reasons:
+            return 0
+
+        repos_by_provider: dict[str, set[str]] = {}
+        for rc in self.config.repos:
+            repos_by_provider.setdefault(rc.provider, set()).add(rc.slug.lower())
+
+        emitted = 0
+        for pname, pcfg in self.config.providers.items():
+            if pcfg.type != "github":
+                continue
+            provider = self.providers.get(pname)
+            if provider is None:
+                continue
+            cursor_key = f"inbox_gh_notif_cursor:{pname}"
+            saved = self.store.get_kv(cursor_key)
+            if saved is None:
+                self.store.set_kv(cursor_key, utc_now_iso())
+                logger.info("Initialized GitHub global notifications baseline for provider '%s'", pname)
+                continue
+
+            cursor_iso = saved[0]
+            try:
+                notifs = provider.list_notifications(
+                    cursor_iso,
+                    participating=self.inbox_cfg.github_participating_only,
+                    limit=50,
+                )
+            except ProviderError as exc:
+                logger.warning("GitHub global notifications failed for '%s': %s", pname, exc)
+                continue
+
+            watched_slugs = repos_by_provider.get(pname, set())
+            max_ts = cursor_iso
+            for n in notifs:
+                if n.updated_at and n.updated_at > max_ts:
+                    max_ts = n.updated_at
+                if not n.unread or n.reason not in allowed_reasons:
+                    continue
+                # Skip notifications already covered with richer detail by repo-level watcher.
+                if n.repo_slug.lower() in watched_slugs and n.reason in (
+                    "comment",
+                    "author",
+                    "mention",
+                    "review_requested",
+                    "ci_activity",
+                ):
+                    continue
+                dedupe_key = f"gh_notif:{pname}:{n.id}:{n.updated_at}"
+                if self.store.is_inbox_seen(dedupe_key):
+                    continue
+
+                if n.reason == "mention":
+                    ev_type = "mention"
+                    summary = "你在该主题中被 @提及。"
+                elif n.reason == "review_requested":
+                    ev_type = "review_requested"
+                    summary = "你已被邀请 Review 该 PR。"
+                elif n.reason == "assign":
+                    ev_type = "comment"
+                    summary = "该主题已指派给你。"
+                elif n.reason == "ci_activity":
+                    ev_type = "ci_failed"
+                    summary = "CI 工作流状态有更新，请查看详情。"
+                else:
+                    ev_type = "comment"
+                    summary = f"有新的互动动态（{n.reason}）。"
+
+                ev = ForgeEvent(
+                    event_type=ev_type,
+                    repo_key=f"{pname}:{n.repo_slug}",
+                    repo_slug=n.repo_slug,
+                    issue_number=n.subject_number,
+                    is_pr=(n.subject_type.lower() == "pullrequest"),
+                    item_title=n.subject_title,
+                    author="",
+                    summary=summary,
+                    html_url=n.html_url,
+                    dedupe_key=dedupe_key,
+                    created_at=n.updated_at or utc_now_iso(),
+                )
+                if self._emit_event(ev, notify=True):
+                    emitted += 1
+
+            if max_ts != cursor_iso:
+                self.store.set_kv(cursor_key, max_ts)
         return emitted
 
     def _check_review_requested(
@@ -645,6 +835,8 @@ class InboxWatcher:
         passed: list[CheckStatus] = []
         for chk in checks:
             st = chk.state.lower()
+            if st in _IGNORED_CHECK_STATES:
+                continue
             if st in _FAILED_STATES:
                 failed.append(chk)
             elif st in _PENDING_STATES:

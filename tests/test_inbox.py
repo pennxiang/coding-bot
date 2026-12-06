@@ -7,13 +7,14 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from coding_bot.config import InboxConfig, WeixinConfig
+from coding_bot.config import InboxConfig, ProviderConfig, RepoConfig, WeixinConfig
 from coding_bot.daemon import CodingBotDaemon
 from coding_bot.inbox import InboxWatcher, format_inbox_history_text
 from coding_bot.models import (
     CheckStatus,
     Comment,
     ForgeEvent,
+    ForgeNotification,
     IssueOrPR,
     PullReview,
     ReviewInlineComment,
@@ -54,6 +55,8 @@ class _FakeInboxProvider(ForgeProvider):
         self.open_prs: list[IssueOrPR] = []
         self.reviews: dict[int, list[PullReview]] = {}
         self.review_comments: dict[tuple[int, str], list[ReviewInlineComment]] = {}
+        self.recent_review_comments: list[tuple[int, ReviewInlineComment]] = []
+        self.notifications: list[ForgeNotification] = []
         self.checks: dict[str, list[CheckStatus]] = {}
         self.posted: list[tuple[int, str]] = []
 
@@ -93,6 +96,16 @@ class _FakeInboxProvider(ForgeProvider):
 
     def list_commit_checks(self, repo_slug: str, commit_sha: str) -> list[CheckStatus]:
         return list(self.checks.get(commit_sha, []))
+
+    def list_recent_review_comments(
+        self, repo_slug: str, since_iso: str, limit: int = 50
+    ) -> list[tuple[int, ReviewInlineComment]]:
+        return list(self.recent_review_comments)
+
+    def list_notifications(
+        self, since_iso: str = "", *, participating: bool = True, limit: int = 50
+    ) -> list[ForgeNotification]:
+        return list(self.notifications)
 
 
 class InboxWatcherTests(unittest.TestCase):
@@ -464,6 +477,142 @@ class InboxWatcherTests(unittest.TestCase):
                 self.assertIn("暂无近期高优先级动态", format_inbox_history_text([]))
             finally:
                 daemon.stop()
+
+    def test_github_standalone_review_replies_actions_bot_and_global_notifications(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            base = make_test_config(tmp_path)
+            gh_prov_cfg = ProviderConfig(
+                name="github",
+                type="github",
+                base_url="https://api.github.com",
+                allowed_users=("alice",),
+                gh_auth=True,
+            )
+            gh_repo_cfg = RepoConfig(provider="github", slug="acme/gh-repo")
+            cfg = replace(
+                base,
+                providers={"github": gh_prov_cfg},
+                repos=(gh_repo_cfg,),
+                inbox=InboxConfig(
+                    enabled=True,
+                    ci_pass_settle_sec=0,
+                    github_global_notifications=True,
+                    github_notification_reasons=("mention", "review_requested"),
+                ),
+            )
+            store = StateStore(tmp_path / "state.db")
+            provider = _FakeInboxProvider()
+            my_pr = IssueOrPR(
+                number=15,
+                title="GitHub PR",
+                body="",
+                author="alice",
+                is_pr=True,
+                state="open",
+                html_url="https://github.com/acme/gh-repo/pull/15",
+                head_sha="sha-gh-1",
+            )
+            provider.open_prs = [my_pr]
+            provider.items[15] = my_pr
+            provider.checks["sha-gh-1"] = [
+                CheckStatus("lint", "cancelled"),
+                CheckStatus("unit", "success"),
+            ]
+            notifier = _RecordingNotifier()
+            watcher = InboxWatcher(
+                config=cfg,
+                store=store,
+                providers={"github": provider},
+                notifier=notifier,
+            )
+            try:
+                # 1. Baseline poll -> 0 alerts
+                self.assertEqual(watcher.poll_once(), 0)
+
+                # 2. github-actions[bot] comment failure -> ci_failed
+                watcher.handle_comment(
+                    gh_repo_cfg,
+                    gh_prov_cfg,
+                    provider,
+                    Comment(
+                        "ga-1",
+                        "github-actions[bot]",
+                        "Workflow failed on step pytest",
+                        "2026-12-05T04:00:00Z",
+                        "",
+                        15,
+                    ),
+                )
+
+                # 3. Standalone inline review reply + already-bundled review reply (deduped)
+                provider.reviews[15] = [
+                    PullReview(id="rv-10", author="bob", state="COMMENT", body="summary", comments_count=1)
+                ]
+                provider.review_comments[(15, "rv-10")] = [
+                    ReviewInlineComment("rc-bundled", "a.py", 10, "fix typo", "bob", review_id="rv-10")
+                ]
+                provider.recent_review_comments = [
+                    (
+                        15,
+                        ReviewInlineComment(
+                            "rc-bundled", "a.py", 10, "fix typo", "bob",
+                            review_id="rv-10", created_at="2026-12-05T04:01:00Z",
+                        ),
+                    ),
+                    (
+                        15,
+                        ReviewInlineComment(
+                            "rc-standalone", "b.py", 22, "Follow-up inline reply", "bob",
+                            review_id="rv-other", created_at="2026-12-05T04:02:00Z",
+                        ),
+                    ),
+                ]
+
+                # 4. Global /notifications: watched-repo mention skipped (avoid double push),
+                #    external OSS repo mention pushed, low-signal 'subscribed' ignored.
+                provider.notifications = [
+                    ForgeNotification(
+                        id="n-watched",
+                        reason="mention",
+                        repo_slug="acme/gh-repo",
+                        subject_type="PullRequest",
+                        subject_number=15,
+                        subject_title="GitHub PR",
+                        html_url="https://github.com/acme/gh-repo/pull/15",
+                        updated_at="2026-12-05T04:03:00Z",
+                    ),
+                    ForgeNotification(
+                        id="n-ext",
+                        reason="mention",
+                        repo_slug="oss/external-lib",
+                        subject_type="Issue",
+                        subject_number=303,
+                        subject_title="Question for @alice",
+                        html_url="https://github.com/oss/external-lib/issues/303",
+                        updated_at="2026-12-05T04:04:00Z",
+                    ),
+                    ForgeNotification(
+                        id="n-noise",
+                        reason="subscribed",
+                        repo_slug="oss/external-lib",
+                        subject_type="Issue",
+                        subject_number=304,
+                        subject_title="Noisy thread",
+                        html_url="https://github.com/oss/external-lib/issues/304",
+                        updated_at="2026-12-05T04:05:00Z",
+                    ),
+                ]
+
+                emitted = watcher.poll_once()
+                # Expect: rv-10 (1) + rc-standalone (1) + n-ext (1) = 3 (rc-bundled deduped, n-watched skipped, n-noise filtered)
+                self.assertEqual(emitted, 3)
+                types = [e.event_type for e in notifier.events]
+                self.assertEqual(types, ["ci_failed", "review_comment", "review_comment", "mention"])
+                self.assertEqual(notifier.events[-1].repo_slug, "oss/external-lib")
+                self.assertEqual(notifier.events[-1].issue_number, 303)
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

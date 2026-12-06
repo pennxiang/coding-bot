@@ -167,6 +167,23 @@ class ReviewInlineComment:
     body: str
     author: str = ""
     html_url: str = ""
+    review_id: str = ""
+    created_at: str = ""
+
+
+@dataclass(frozen=True)
+class ForgeNotification:
+    """Normalized forge-wide notification (e.g. GitHub /notifications)."""
+
+    id: str
+    reason: str
+    repo_slug: str
+    subject_type: str  # PullRequest | Issue | Discussion | Release | ...
+    subject_number: int
+    subject_title: str
+    html_url: str = ""
+    updated_at: str = ""
+    unread: bool = True
 
 
 @dataclass(frozen=True)
