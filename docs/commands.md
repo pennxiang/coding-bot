@@ -60,8 +60,9 @@ coding-bot install git-hook
 
 | Command | Purpose | Examples |
 | :--- | :--- | :--- |
-| `coding-bot sessions` | Shortcut for `coding-bot session list` — list tracked PR/branch sessions | `coding-bot sessions --host dev-laptop --limit 20` |
+| `coding-bot sessions` | Shortcut for `coding-bot session list` — list tracked PR/branch sessions (each PR shows its latest session) | `coding-bot sessions --prs --mine` (only PRs pushed from this machine)<br>`coding-bot sessions --prs --open --mine`<br>`coding-bot sessions --host dev-laptop --limit 20` |
 | `coding-bot session sync` | Replay unsynced records from `~/.coding-bot/local-sessions.db` to central host | `coding-bot session sync` |
+| `coding-bot session prune` | Remove junk records from local-filesystem unit-test pushes or non-branch refs | `coding-bot session prune` |
 | `coding-bot attach <target>` | Resume the session that produced a PR or branch (isolated worktree if main dir moved/dirty, or `ssh -t` hop if remote) | `coding-bot attach demo-repo#128`<br>`coding-bot attach demo-repo#128 --list`<br>`coding-bot attach demo-repo#128 --dry-run`<br>`coding-bot attach demo-repo#128 --worktree`<br>`coding-bot attach demo-repo#128 --session-id 845bc7` |
 | `coding-bot session ping` | Verify local or central ledger reachability | `coding-bot session ping --db ~/.coding-bot/state.db` |
 

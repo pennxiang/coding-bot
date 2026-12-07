@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import subprocess
+import time
 from pathlib import Path
 
 from coding_bot.sessions.adapters.base import DetectionContext, SessionAdapter
@@ -80,18 +82,52 @@ def _extract_claude_jsonl_meta(jsonl_path: Path) -> tuple[str, str, set[str]]:
     return session_id, name, branches
 
 
+def _git_common_repo_root(cwd: Path) -> Path | None:
+    """When `cwd` is a git worktree, resolve the parent main repository directory."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.strip()
+    if not raw:
+        return None
+    common_dir = Path(raw)
+    if not common_dir.is_absolute():
+        common_dir = (cwd / common_dir).resolve()
+    else:
+        common_dir = common_dir.resolve()
+    if common_dir.name == ".git":
+        return common_dir.parent
+    return common_dir
+
+
 def _find_latest_claude_session(
     cwd: Path,
     branch: str,
     projects_dir: Path = DEFAULT_CLAUDE_PROJECTS_DIR,
 ) -> tuple[str, str]:
-    """Locate the most recent Claude session matching `cwd` (preferring matching `branch`)."""
+    """Locate the most recent Claude session matching `cwd`, its parent worktree root, or `branch`."""
     root = projects_dir.expanduser()
     if not root.is_dir():
         return "", ""
 
+    candidate_roots: list[Path] = [cwd, cwd.resolve()]
+    main_root = _git_common_repo_root(cwd)
+    if main_root is not None:
+        candidate_roots.append(main_root)
+    if cwd.resolve().parent != cwd.resolve():
+        candidate_roots.append(cwd.resolve().parent)
+
     candidate_dirs: list[Path] = []
-    for base in (cwd, cwd.resolve()):
+    for base in candidate_roots:
         encoded = encode_claude_project_dir(base)
         cand = root / encoded
         if cand.is_dir() and cand not in candidate_dirs:
@@ -100,18 +136,36 @@ def _find_latest_claude_session(
     jsonl_files: list[Path] = []
     for d in candidate_dirs:
         jsonl_files.extend(p for p in d.glob("*.jsonl") if p.is_file())
-    if not jsonl_files:
-        return "", ""
 
-    jsonl_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    fallback: tuple[str, str] = ("", "")
-    for idx, jf in enumerate(jsonl_files[:12]):
+    if jsonl_files:
+        jsonl_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        fallback: tuple[str, str] = ("", "")
+        for idx, jf in enumerate(jsonl_files[:12]):
+            sid, title, branches = _extract_claude_jsonl_meta(jf)
+            if idx == 0:
+                fallback = (sid, title)
+            if branch and branch in branches:
+                return sid, title
+        return fallback
+
+    # Sibling-worktree fallback: scan recently active JSONLs across all Claude projects (last 15m).
+    now = time.time()
+    recent_all: list[tuple[float, Path]] = []
+    for p in root.glob("*/*.jsonl"):
+        if not p.is_file():
+            continue
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            continue
+        if (now - mt) <= 900.0:
+            recent_all.append((mt, p))
+    recent_all.sort(key=lambda item: item[0], reverse=True)
+    for _, jf in recent_all[:10]:
         sid, title, branches = _extract_claude_jsonl_meta(jf)
-        if idx == 0:
-            fallback = (sid, title)
         if branch and branch in branches:
             return sid, title
-    return fallback
+    return "", ""
 
 
 def _is_ide_context(ctx: DetectionContext) -> bool:

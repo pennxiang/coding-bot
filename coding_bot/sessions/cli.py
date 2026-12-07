@@ -20,7 +20,12 @@ from coding_bot.sessions.hook import (
     save_hook_config,
     verify_bidirectional_ssh,
 )
-from coding_bot.sessions.ledger import SessionLedger, parse_repo_slug_from_remote
+from coding_bot.sessions.ledger import (
+    SessionLedger,
+    is_network_git_remote,
+    is_temp_directory,
+    parse_repo_slug_from_remote,
+)
 from coding_bot.sessions.models import HookConfig, PushRecord, TrackedBranch
 from coding_bot.sessions.sync import SessionSyncService
 from coding_bot.sessions.transport import TransportError
@@ -88,7 +93,7 @@ def _git_remote_url(cwd: Path, remote_name: str) -> str:
 
 
 def _parse_pre_push_stdin(raw: str) -> list[tuple[str, str]]:
-    """Parse Git pre-push stdin lines into `[(branch_name, local_sha), ...]`."""
+    """Parse Git pre-push stdin lines into `[(branch_name, local_sha), ...]` (branches only)."""
     pushes: list[tuple[str, str]] = []
     for line in raw.splitlines():
         parts = line.strip().split()
@@ -97,13 +102,13 @@ def _parse_pre_push_stdin(raw: str) -> list[tuple[str, str]]:
         local_ref, local_sha, remote_ref, _remote_sha = parts[:4]
         if local_sha == ZERO_SHA or local_ref == "(delete)":
             continue
-        ref = local_ref if local_ref.startswith("refs/heads/") else remote_ref
-        if ref.startswith("refs/heads/"):
-            branch = ref[len("refs/heads/") :]
-        elif ref.startswith("refs/tags/"):
-            continue
+        # Only track real branches (`refs/heads/*`); ignore tags, notes, and `refs/pull/*`.
+        if remote_ref.startswith("refs/heads/"):
+            branch = remote_ref[len("refs/heads/") :]
+        elif local_ref.startswith("refs/heads/") and not remote_ref.startswith("refs/"):
+            branch = local_ref[len("refs/heads/") :]
         else:
-            branch = ref
+            continue
         if branch:
             pushes.append((branch, local_sha))
     return pushes
@@ -235,6 +240,12 @@ def _cmd_record(args: argparse.Namespace) -> int:
     cfg = _resolve_effective_hook_config(args.hook_config)
     cwd = Path(args.cwd or os.getcwd()).resolve()
     remote_url = (args.remote_url or "").strip() or _git_remote_url(cwd, args.remote_name)
+
+    # Skip unit-test temp directories and local-filesystem bare repos unless explicitly forced.
+    if not getattr(args, "allow_local_remote", False):
+        if is_temp_directory(cwd) or not is_network_git_remote(remote_url):
+            return 0
+
     repo_slug = (args.repo_slug or "").strip() or parse_repo_slug_from_remote(remote_url)
     if not repo_slug:
         repo_slug = cwd.name
@@ -316,12 +327,37 @@ def _cmd_query_json(args: argparse.Namespace) -> int:
             items = ledger.list_branches(
                 repo_slug=args.repo or "",
                 host_id=args.host or "",
+                pr_only=bool(getattr(args, "prs", False)),
+                open_only=bool(getattr(args, "open_only", False)),
                 limit=max(1, args.limit),
             )
         print(json.dumps([it.to_dict() for it in items], ensure_ascii=False))
         return 0
     finally:
         ledger.close()
+
+
+def _cmd_prune(args: argparse.Namespace) -> int:
+    cfg = _resolve_effective_hook_config(args.hook_config, db_override=args.db or "")
+    target_db = Path(args.db).expanduser() if args.db else cfg.central_db_path
+    total_removed = 0
+    ledger = SessionLedger(target_db)
+    try:
+        removed = ledger.prune_local_noise()
+        total_removed += removed
+        print(f"Pruned {removed} non-network/temp record(s) from {target_db}")
+    finally:
+        ledger.close()
+
+    if not args.db and not cfg.is_local_central and cfg.local_db_path.is_file():
+        local_ledger = SessionLedger(cfg.local_db_path)
+        try:
+            removed_local = local_ledger.prune_local_noise()
+            total_removed += removed_local
+            print(f"Pruned {removed_local} non-network/temp record(s) from {cfg.local_db_path}")
+        finally:
+            local_ledger.close()
+    return 0
 
 
 def _cmd_sync(args: argparse.Namespace) -> int:
@@ -335,10 +371,15 @@ def _cmd_sync(args: argparse.Namespace) -> int:
 def _cmd_list(args: argparse.Namespace) -> int:
     cfg = _resolve_effective_hook_config(args.hook_config, db_override=args.db or "")
     sync = SessionSyncService(cfg)
+    host_filter = args.host or ""
+    if getattr(args, "mine", False) and not host_filter:
+        host_filter = cfg.host_id
     try:
         items, used_fallback = sync.query_branches(
             repo_slug=args.repo or "",
-            host_id=args.host or "",
+            host_id=host_filter,
+            pr_only=bool(getattr(args, "prs", False)),
+            open_only=bool(getattr(args, "open_only", False)),
             limit=max(1, args.limit),
         )
     except TransportError as exc:
@@ -507,8 +548,26 @@ def configure_install_git_hook_parser(parser: argparse.ArgumentParser) -> None:
 def _configure_list_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--hook-config", default=str(DEFAULT_HOOK_CONFIG_PATH))
     parser.add_argument("--db", default="")
-    parser.add_argument("--repo", default="")
-    parser.add_argument("--host", default="")
+    parser.add_argument("--repo", default="", help="Filter by repo name or owner/repo")
+    parser.add_argument("--host", default="", help="Filter by origin machine host_id")
+    parser.add_argument(
+        "--mine",
+        action="store_true",
+        help="Shortcut for --host <current machine host_id from hook.toml>",
+    )
+    parser.add_argument(
+        "--prs",
+        "--pr-only",
+        dest="prs",
+        action="store_true",
+        help="Show only entries bound to a Pull Request (hide plain branch pushes)",
+    )
+    parser.add_argument(
+        "--open",
+        dest="open_only",
+        action="store_true",
+        help="Show only open Pull Requests",
+    )
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--json", action="store_true")
     parser.set_defaults(_session_handler=_cmd_list)
@@ -552,8 +611,18 @@ def register_session_subcommands(subparsers: argparse._SubParsersAction) -> None
     p_q.add_argument("--target", default="")
     p_q.add_argument("--repo", default="")
     p_q.add_argument("--host", default="")
+    p_q.add_argument("--prs", dest="prs", action="store_true")
+    p_q.add_argument("--open", dest="open_only", action="store_true")
     p_q.add_argument("--limit", type=int, default=30)
     p_q.set_defaults(_session_handler=_cmd_query_json)
+
+    p_prune = sess_sub.add_parser(
+        "prune",
+        help="Remove junk records from local-filesystem unit tests or non-branch refs",
+    )
+    p_prune.add_argument("--hook-config", default=str(DEFAULT_HOOK_CONFIG_PATH))
+    p_prune.add_argument("--db", default="")
+    p_prune.set_defaults(_session_handler=_cmd_prune)
 
     p_sync = sess_sub.add_parser("sync", help="Replay unsynced local backup records to central host")
     p_sync.add_argument("--hook-config", default=str(DEFAULT_HOOK_CONFIG_PATH))

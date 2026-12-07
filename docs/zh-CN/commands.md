@@ -60,8 +60,9 @@ coding-bot install git-hook
 
 | 指令 | 用途 | 常用示例 |
 | :--- | :--- | :--- |
-| `coding-bot sessions` | `coding-bot session list` 的快捷方式——查看已登记的 PR/分支会话台账 | `coding-bot sessions --host dev-laptop --limit 20` |
+| `coding-bot sessions` | `coding-bot session list` 的快捷方式——查看已登记的 PR/分支会话台账（每个 PR 默认只展示最近一次活跃会话） | `coding-bot sessions --prs --mine`（只看从当前本机推过的 PR）<br>`coding-bot sessions --prs --open --mine`（只看本机未关闭 PR）<br>`coding-bot sessions --host dev-laptop --limit 20` |
 | `coding-bot session sync` | 手动将本机离线备份（`~/.coding-bot/local-sessions.db`）中未同步记录补发给中心机 | `coding-bot session sync` |
+| `coding-bot session prune` | 清理本地单测临时仓或非分支 ref 产生的历史垃圾记录 | `coding-bot session prune` |
 | `coding-bot attach <目标>` | 一键恢复产出该 PR/分支的原会话（主目录切走/脏时自动建隔离 worktree；异机自动 `ssh -t` 跳转） | `coding-bot attach demo-repo#128`<br>`coding-bot attach demo-repo#128 --list`<br>`coding-bot attach demo-repo#128 --dry-run`<br>`coding-bot attach demo-repo#128 --worktree`<br>`coding-bot attach demo-repo#128 --session-id 845bc7` |
 | `coding-bot session ping` | 检测本机或中心台账库连通性 | `coding-bot session ping --db ~/.coding-bot/state.db` |
 

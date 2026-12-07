@@ -79,6 +79,8 @@ class SessionSyncService:
         target: str = "",
         repo_slug: str = "",
         host_id: str = "",
+        pr_only: bool = False,
+        open_only: bool = False,
         limit: int = 30,
         allow_fallback: bool = True,
     ) -> tuple[list[TrackedBranch], bool]:
@@ -97,6 +99,8 @@ class SessionSyncService:
                 target=target,
                 repo_slug=repo_slug,
                 host_id=host_id,
+                pr_only=pr_only,
+                open_only=open_only,
                 limit=limit,
             )
             return items, False
@@ -110,7 +114,13 @@ class SessionSyncService:
                 found = local_ledger.find_branch(target)
                 return ([found] if found is not None else []), True
             return (
-                local_ledger.list_branches(repo_slug=repo_slug, host_id=host_id, limit=limit),
+                local_ledger.list_branches(
+                    repo_slug=repo_slug,
+                    host_id=host_id,
+                    pr_only=pr_only,
+                    open_only=open_only,
+                    limit=limit,
+                ),
                 True,
             )
         finally:

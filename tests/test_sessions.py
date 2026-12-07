@@ -73,7 +73,14 @@ class _FlakyTransport(SessionTransport):
             ledger.close()
 
     def query_branches(
-        self, *, target: str = "", repo_slug: str = "", host_id: str = "", limit: int = 30
+        self,
+        *,
+        target: str = "",
+        repo_slug: str = "",
+        host_id: str = "",
+        pr_only: bool = False,
+        open_only: bool = False,
+        limit: int = 30,
     ) -> list[TrackedBranch]:
         if not self.online:
             raise TransportError("central host unreachable")
@@ -82,7 +89,13 @@ class _FlakyTransport(SessionTransport):
             if target:
                 found = ledger.find_branch(target)
                 return [found] if found is not None else []
-            return ledger.list_branches(repo_slug=repo_slug, host_id=host_id, limit=limit)
+            return ledger.list_branches(
+                repo_slug=repo_slug,
+                host_id=host_id,
+                pr_only=pr_only,
+                open_only=open_only,
+                limit=limit,
+            )
         finally:
             ledger.close()
 
@@ -912,6 +925,119 @@ default_model = "neon"
                 kwargs = platform_utils.popen_group_kwargs()
                 self.assertIn("creationflags", kwargs)
                 self.assertNotIn("start_new_session", kwargs)
+
+    def test_noise_filtering_prune_pr_mine_filters_and_claude_worktree_detection(self) -> None:
+        from coding_bot.sessions.cli import _parse_pre_push_stdin
+        from coding_bot.sessions.ledger import is_network_git_remote, is_temp_directory
+
+        # 1. Remote & temp-dir filtering
+        self.assertTrue(is_network_git_remote("https://github.com/acme/repo.git"))
+        self.assertTrue(is_network_git_remote("git@github.com:acme/repo.git"))
+        self.assertTrue(is_network_git_remote("ssh://git@git.example.com:2222/org/repo"))
+        self.assertFalse(is_network_git_remote("/var/folders/5k/abc/T/tmp.xyz/origin.git"))
+        self.assertFalse(is_network_git_remote("file:///tmp/origin.git"))
+        self.assertFalse(is_network_git_remote("./local-origin"))
+        self.assertFalse(is_network_git_remote("C:\\temp\\origin.git"))
+        self.assertTrue(is_temp_directory(Path("/var/folders/5k/abc/T/tmp.xyz/work")))
+        self.assertTrue(is_temp_directory(Path("/tmp/test-repo")))
+
+        # 2. _parse_pre_push_stdin ignores refs/pull/* and refs/tags/*
+        raw_stdin = (
+            "refs/heads/feat/real 1111111111111111111111111111111111111111 refs/heads/feat/real 0000000000000000000000000000000000000000\n"
+            "HEAD 2222222222222222222222222222222222222222 refs/pull/904/head 0000000000000000000000000000000000000000\n"
+            "refs/tags/v1.0 3333333333333333333333333333333333333333 refs/tags/v1.0 0000000000000000000000000000000000000000\n"
+        )
+        self.assertEqual(
+            _parse_pre_push_stdin(raw_stdin),
+            [("feat/real", "1111111111111111111111111111111111111111")],
+        )
+
+        # 3. --prs / --open / host filtering & prune_local_noise
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ledger = SessionLedger(tmp_path / "state.db")
+            try:
+                ledger.record_push(
+                    PushRecord(
+                        repo_slug="acme/app",
+                        branch="feat/a",
+                        head_sha="aaa",
+                        host_id="dev-laptop",
+                        client_id="claude-cli",
+                        session_id="sid-1",
+                        remote_url="https://git.example.com/acme/app.git",
+                    ),
+                    mark_synced=True,
+                )
+                ledger.bind_pr("acme/app", "feat/a", 10, pr_state="open")
+                ledger.record_push(
+                    PushRecord(
+                        repo_slug="acme/app",
+                        branch="feat/unopened",
+                        head_sha="bbb",
+                        host_id="dev-laptop",
+                        client_id="claude-cli",
+                        session_id="sid-2",
+                        remote_url="https://git.example.com/acme/app.git",
+                    ),
+                    mark_synced=True,
+                )
+                ledger.record_push(
+                    PushRecord(
+                        repo_slug="var/folders/5k/tmp/origin",
+                        branch="refs/pull/901/head",
+                        head_sha="ccc",
+                        host_id="dev-laptop",
+                        client_id="claude-cli",
+                        remote_url="/var/folders/5k/tmp/origin.git",
+                    ),
+                    mark_synced=True,
+                )
+                prs_only = ledger.list_branches(host_id="dev-laptop", pr_only=True, open_only=True)
+                self.assertEqual(len(prs_only), 1)
+                self.assertEqual(prs_only[0].pr_number, 10)
+
+                pruned = ledger.prune_local_noise()
+                self.assertEqual(pruned, 1)
+                self.assertEqual(len(ledger.list_branches()), 2)
+            finally:
+                ledger.close()
+
+            # 4. Claude worktree session detection resolves parent main repo project dir
+            main_repo = tmp_path / "main-repo"
+            subprocess.run(["git", "init", "-b", "main", str(main_repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(main_repo), "config", "user.email", "a@b.c"], check=True)
+            subprocess.run(["git", "-C", str(main_repo), "config", "user.name", "Tester"], check=True)
+            (main_repo / "f.txt").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(main_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(main_repo), "commit", "-m", "init"], check=True, capture_output=True)
+            wt_dir = tmp_path / "sibling-wt"
+            subprocess.run(
+                ["git", "-C", str(main_repo), "worktree", "add", "-b", "feat/wt", str(wt_dir)],
+                check=True,
+                capture_output=True,
+            )
+
+            claude_root = tmp_path / "claude-projects"
+            main_proj = claude_root / encode_claude_project_dir(main_repo)
+            main_proj.mkdir(parents=True)
+            wt_sid = "22222222-3333-4444-5555-666666666666"
+            (main_proj / f"{wt_sid}.jsonl").write_text(
+                json.dumps({"type": "user", "gitBranch": "feat/wt", "message": {"content": "Fix wt"}})
+                + "\n"
+                + json.dumps({"type": "ai-title", "aiTitle": "Worktree PR fix"})
+                + "\n",
+                encoding="utf-8",
+            )
+            adapter = ClaudeCliAdapter(projects_dir=claude_root)
+            det = adapter.detect(
+                DetectionContext(cwd=wt_dir, branch="feat/wt", env={"CLAUDECODE": "1"})
+            )
+            self.assertIsNotNone(det)
+            assert det is not None
+            self.assertEqual(det.session_id, wt_sid)
+            self.assertEqual(det.session_name, "Worktree PR fix")
+            self.assertTrue(det.resumable)
 
 
 if __name__ == "__main__":

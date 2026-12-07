@@ -35,6 +35,8 @@ class SessionTransport(ABC):
         target: str = "",
         repo_slug: str = "",
         host_id: str = "",
+        pr_only: bool = False,
+        open_only: bool = False,
         limit: int = 30,
     ) -> list[TrackedBranch]:
         """Query tracked branches/PRs from the central ledger."""
@@ -73,6 +75,8 @@ class LocalSqliteTransport(SessionTransport):
         target: str = "",
         repo_slug: str = "",
         host_id: str = "",
+        pr_only: bool = False,
+        open_only: bool = False,
         limit: int = 30,
     ) -> list[TrackedBranch]:
         ledger = SessionLedger(self.db_path)
@@ -80,7 +84,13 @@ class LocalSqliteTransport(SessionTransport):
             if target:
                 found = ledger.find_branch(target)
                 return [found] if found is not None else []
-            return ledger.list_branches(repo_slug=repo_slug, host_id=host_id, limit=limit)
+            return ledger.list_branches(
+                repo_slug=repo_slug,
+                host_id=host_id,
+                pr_only=pr_only,
+                open_only=open_only,
+                limit=limit,
+            )
         finally:
             ledger.close()
 
@@ -167,6 +177,8 @@ class SshTransport(SessionTransport):
         target: str = "",
         repo_slug: str = "",
         host_id: str = "",
+        pr_only: bool = False,
+        open_only: bool = False,
         limit: int = 30,
     ) -> list[TrackedBranch]:
         args = ["session", "query-json", "--db", self.central_db_path, "--limit", str(limit)]
@@ -176,6 +188,10 @@ class SshTransport(SessionTransport):
             args.extend(["--repo", repo_slug])
         if host_id:
             args.extend(["--host", host_id])
+        if pr_only:
+            args.append("--prs")
+        if open_only:
+            args.append("--open")
         proc = self._ssh_exec(args, timeout_sec=max(self.timeout_sec, 8))
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"

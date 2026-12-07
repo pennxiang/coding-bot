@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,40 @@ from coding_bot.sessions.models import BranchSession, PushRecord, TrackedBranch
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_network_git_remote(remote_url: str) -> bool:
+    """Return True only for real network Git remotes (excludes local paths / `file://` test repos)."""
+    raw = (remote_url or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if low.startswith(("file://", "/", "./", "../", "~")):
+        return False
+    # Windows drive path e.g. C:\repo or C:/repo
+    if re.match(r"^[a-zA-Z]:[\\/]", raw):
+        return False
+    if low.startswith(("https://", "http://", "ssh://", "git://")):
+        return True
+    # SCP-style SSH remote: git@host:owner/repo (must not contain path separators before ':')
+    return re.match(r"^[^@/\s\\]+@[^:/\s\\]+:.+$", raw) is not None
+
+
+def is_temp_directory(cwd: Path) -> bool:
+    """Return True if `cwd` resides inside a system temp directory (typically unit-test sandboxes)."""
+    try:
+        resolved = str(Path(cwd).expanduser().resolve()).lower().replace("\\", "/")
+    except OSError:
+        resolved = str(cwd).lower().replace("\\", "/")
+    sys_tmp = str(Path(tempfile.gettempdir()).resolve()).lower().replace("\\", "/").rstrip("/")
+    prefixes = [
+        "/tmp/",
+        "/private/tmp/",
+        "/var/folders/",
+        "/private/var/folders/",
+        f"{sys_tmp}/",
+    ]
+    return any(resolved.startswith(p) or resolved == p.rstrip("/") for p in prefixes if p != "/")
 
 
 def parse_repo_slug_from_remote(remote_url: str) -> str:
@@ -468,6 +503,8 @@ class SessionLedger:
         pr_number: int | None = None,
         branch: str = "",
         host_id: str = "",
+        pr_only: bool = False,
+        open_only: bool = False,
         limit: int = 30,
     ) -> list[TrackedBranch]:
         clauses: list[str] = []
@@ -484,6 +521,10 @@ class SessionLedger:
         if pr_number is not None:
             clauses.append("tb.pr_number = ?")
             params.append(pr_number)
+        if pr_only:
+            clauses.append("tb.pr_number IS NOT NULL")
+        if open_only:
+            clauses.append("LOWER(tb.pr_state) = 'open'")
         if branch:
             clauses.append("tb.branch = ?")
             params.append(branch.strip())
@@ -506,6 +547,38 @@ class SessionLedger:
                 [*params, max(1, limit)],
             ).fetchall()
             return self._hydrate_branches(rows)
+
+    def prune_local_noise(self) -> int:
+        """Delete junk records created by local-filesystem unit-test pushes or non-branch refs."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, repo_slug, branch, pr_number, remote_url FROM tracked_branches"
+            ).fetchall()
+            bad_ids: list[int] = []
+            for r in rows:
+                if r["pr_number"] is not None:
+                    continue
+                br = str(r["branch"] or "")
+                remote = str(r["remote_url"] or "")
+                slug = str(r["repo_slug"] or "").lower()
+                if br.startswith("refs/"):
+                    bad_ids.append(int(r["id"]))
+                    continue
+                if remote and not is_network_git_remote(remote):
+                    bad_ids.append(int(r["id"]))
+                    continue
+                if slug.startswith(("var/folders/", "private/var/folders/", "tmp/", "private/tmp/")):
+                    bad_ids.append(int(r["id"]))
+                    continue
+            if not bad_ids:
+                return 0
+            placeholders = ",".join("?" for _ in bad_ids)
+            self._conn.execute(
+                f"DELETE FROM tracked_branches WHERE id IN ({placeholders})",
+                bad_ids,
+            )
+            self._conn.commit()
+            return len(bad_ids)
 
     def get_by_repo_pr(self, repo_slug: str, pr_number: int) -> TrackedBranch | None:
         items = self.list_branches(repo_slug=repo_slug, pr_number=pr_number, limit=1)
