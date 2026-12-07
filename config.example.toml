@@ -100,6 +100,9 @@ timeout_sec = 7200
 # notify_review_requested = true
 # notify_ci_failure = true            # Immediate push on CI failure/error
 # notify_ci_success = true            # Single debounced summary when all CI checks pass
+# notify_pr_merged = true             # Concise alert when a tracked PR is merged or closed
+# daily_digest_time = "19:00"         # Optional 24h HH:MM daily PR digest (empty = disabled)
+# daily_digest_timezone = "Asia/Shanghai"  # Optional IANA timezone (empty = host local timezone)
 # ci_pass_settle_sec = 30
 # max_inline_comments = 5
 # ci_authors = ["jenkins", "ci", "ci-bot", "bot-ci", "gitea-actions", "github-actions[bot]", "drone"]

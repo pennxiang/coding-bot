@@ -13,21 +13,23 @@ import sys
 from pathlib import Path
 
 from coding_bot.board import BoardService, format_board_text, snapshot_to_dict
+from coding_bot.channels import compose_channel_notifier, create_channels
 from coding_bot.config import AppConfig, ConfigError, load_config, resolve_secret, resolve_token
 from coding_bot.daemon import CodingBotDaemon
-from coding_bot.inbox import format_inbox_history_text
-from coding_bot.models import Comment
+from coding_bot.inbox import InboxWatcher, format_inbox_history_text
+from coding_bot.models import Comment, ForgeEvent
 from coding_bot.notifier import NullNotifier, ProgressSnapshot, create_notifier
 from coding_bot.parser import CommandParseError, parse_comment
 from coding_bot.providers import create_provider
 from coding_bot.quota import fetch_agy_usage, format_quota_markdown
 from coding_bot.sessions import (
+    SessionLedger,
     configure_install_git_hook_parser,
     dispatch_session_command,
     load_hook_config,
     register_session_subcommands,
 )
-from coding_bot.store import StateStore
+from coding_bot.store import StateStore, utc_now_iso
 from coding_bot.weixin import (
     WeixinCredentials,
     WeixinILinkClient,
@@ -82,12 +84,17 @@ def _cmd_check_config(args: argparse.Namespace) -> int:
         print(f"WeChat ClawBot: {wx_state} (credentials={cfg.weixin.credentials_path})")
     if cfg.inbox is not None:
         inbox_state = "enabled" if cfg.inbox.enabled else "disabled"
+        digest_info = ""
+        if cfg.inbox.daily_digest_time:
+            tz_s = cfg.inbox.daily_digest_timezone or "local"
+            digest_info = f", daily_digest={cfg.inbox.daily_digest_time} ({tz_s})"
         print(
             f"Inbox watcher: {inbox_state} "
             f"(poll_interval={cfg.inbox.poll_interval_sec}s, "
             f"reviews={cfg.inbox.notify_reviews}, "
             f"ci_fail={cfg.inbox.notify_ci_failure}, "
-            f"ci_pass={cfg.inbox.notify_ci_success})"
+            f"ci_pass={cfg.inbox.notify_ci_success}, "
+            f"pr_merged={cfg.inbox.notify_pr_merged}{digest_info})"
         )
     if cfg.general.workspace_roots:
         roots_str = [str(p) for p in cfg.general.workspace_roots]
@@ -371,6 +378,44 @@ def _cmd_inbox(args: argparse.Namespace) -> int:
         print(json.dumps(rows, ensure_ascii=False, indent=2))
     else:
         print(format_inbox_history_text(rows, bot_name=cfg.general.bot_name))
+    return 0
+
+
+def _cmd_digest(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    db_path = cfg.general.work_root / "state.db"
+    store = StateStore(db_path)
+    ledger = SessionLedger(db_path)
+    try:
+        watcher = InboxWatcher(
+            config=cfg,
+            store=store,
+            providers={},
+            notifier=NullNotifier(),
+            session_ledger=ledger,
+        )
+        digest_text = watcher.build_daily_digest(host_id=args.host or "")
+        print(digest_text)
+        if args.send:
+            channels = create_channels(cfg)
+            notifier = compose_channel_notifier(channels)
+            ev = ForgeEvent(
+                event_type="daily_digest",
+                repo_key="digest:daily",
+                repo_slug="",
+                issue_number=0,
+                is_pr=False,
+                item_title="",
+                author="",
+                summary=digest_text,
+                dedupe_key=f"daily_digest:manual:{utc_now_iso()}",
+                created_at=utc_now_iso(),
+            )
+            notifier.on_forge_event(ev)
+            print("\nDigest sent to configured notification channels.")
+    finally:
+        ledger.close()
+        store.close()
     return 0
 
 
@@ -886,6 +931,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_inbox.add_argument("--poll", action="store_true", help="Run one inbox PR/review/CI poll pass now")
     p_inbox.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
+    p_digest = sub.add_parser(
+        "digest", help="Print (or push via --send) the daily PR summary with cleanup & resume hints"
+    )
+    p_digest.add_argument("--config", default=str(Path("config.toml")), help="Path to config.toml")
+    p_digest.add_argument("--host", default="", help="Optional machine host_id filter")
+    p_digest.add_argument(
+        "--send", action="store_true", help="Push the digest through configured notification channels"
+    )
+
     p_parse = sub.add_parser("parse", help="Test parsing a comment locally")
     p_parse.add_argument("--config", default="config.toml", help="Path to config.toml")
     p_parse.add_argument("--repo", required=True, help="Repo slug or provider:slug")
@@ -954,6 +1008,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_board(args)
         if args.command == "inbox":
             return _cmd_inbox(args)
+        if args.command == "digest":
+            return _cmd_digest(args)
         if args.command == "test-notify":
             return _cmd_test_notify(args)
         if args.command == "weixin-login":
@@ -966,7 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.install_command == "service":
                 return _cmd_install_service(args)
             return dispatch_session_command(args)
-        if args.command in ("session", "sessions", "attach"):
+        if args.command in ("session", "sessions", "attach", "watch"):
             return dispatch_session_command(args)
         return 2
     except (ConfigError, CommandParseError) as exc:

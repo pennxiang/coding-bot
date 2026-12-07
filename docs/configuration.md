@@ -59,4 +59,21 @@ timeout_sec = 0               # Unlimited total wall-clock duration while active
 | **Telegram** | `[notifications.telegram]` | Live in-place `editMessageText` status cards + terminal alerts. |
 | **Generic Webhook** | `[notifications.webhook]` | Structured JSON POST for WeCom, Feishu, Slack, Bark, or custom relays. |
 
+---
+
+## 4. PR Merge Alerts, Custom Comment Extractors & Daily Digest
+
+Under `[inbox]`, `coding-bot` provides deterministic, zero-token PR lifecycle automation:
+
+```toml
+[inbox]
+enabled = true
+notify_pr_merged = true                  # Push concise `<repo> #<pr> merged <machine>` alerts
+daily_digest_time = "19:00"              # 24-hour HH:MM trigger time (empty = disabled)
+daily_digest_timezone = "Asia/Shanghai"  # IANA timezone via stdlib zoneinfo (empty = host local)
+```
+
+- **Daily PR Digest**: Fires once per local calendar day after `daily_digest_time` (persisted in `state.db` `kv_state`), listing today's merged PRs (which terminal sessions/worktrees can be closed) and open PRs with their latest blocker plus `coding-bot attach` / `resume` commands. Also triggerable anytime via `coding-bot digest [--send]` or WeChat DM `汇总` / `日报`.
+- **Pluggable `CommentExtractor` Hook**: Custom CI/review bot comment parsers can subclass `coding_bot.inbox.CommentExtractor` and call `register_comment_extractor()` to deterministically `drop` noisy bot comments or `emit` structured alerts (`approval_blocked`, `review_changes`, `ci_failed`) with zero LLM tokens.
+
 See [config.example.toml](../config.example.toml) for every supported key and default value.

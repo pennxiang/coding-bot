@@ -7,8 +7,10 @@ import re
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 VALID_PROVIDER_TYPES = ("gitea", "github")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -260,6 +262,7 @@ DEFAULT_GITHUB_NOTIFICATION_REASONS: tuple[str, ...] = (
     "author",
     "comment",
 )
+_DAILY_DIGEST_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
 @dataclass(frozen=True)
@@ -276,6 +279,9 @@ class InboxConfig:
     notify_review_requested: bool = True
     notify_ci_failure: bool = True
     notify_ci_success: bool = True
+    notify_pr_merged: bool = True
+    daily_digest_time: str = ""
+    daily_digest_timezone: str = ""
     ci_pass_settle_sec: int = 30
     max_inline_comments: int = 5
     ci_authors: tuple[str, ...] = DEFAULT_CI_AUTHORS
@@ -555,6 +561,22 @@ def _parse_inbox(raw_inbox: Any) -> InboxConfig | None:
         )
     )
 
+    daily_digest_time = str(raw_inbox.get("daily_digest_time", "") or "").strip()
+    if daily_digest_time and not _DAILY_DIGEST_TIME_RE.match(daily_digest_time):
+        raise ConfigError(
+            f"[inbox].daily_digest_time must be in 24-hour 'HH:MM' format (got '{daily_digest_time}')"
+        )
+
+    daily_digest_timezone = str(raw_inbox.get("daily_digest_timezone", "") or "").strip()
+    if daily_digest_timezone:
+        try:
+            ZoneInfo(daily_digest_timezone)
+        except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
+            raise ConfigError(
+                f"[inbox].daily_digest_timezone is not a valid IANA timezone "
+                f"'{daily_digest_timezone}': {exc}"
+            ) from exc
+
     return InboxConfig(
         enabled=enabled,
         poll_interval_sec=poll_interval_sec,
@@ -566,6 +588,9 @@ def _parse_inbox(raw_inbox: Any) -> InboxConfig | None:
         notify_review_requested=_parse_bool_opt(raw_inbox, "notify_review_requested", True),
         notify_ci_failure=_parse_bool_opt(raw_inbox, "notify_ci_failure", True),
         notify_ci_success=_parse_bool_opt(raw_inbox, "notify_ci_success", True),
+        notify_pr_merged=_parse_bool_opt(raw_inbox, "notify_pr_merged", True),
+        daily_digest_time=daily_digest_time,
+        daily_digest_timezone=daily_digest_timezone,
         ci_pass_settle_sec=ci_pass_settle_sec,
         max_inline_comments=max_inline_comments,
         ci_authors=ci_authors,

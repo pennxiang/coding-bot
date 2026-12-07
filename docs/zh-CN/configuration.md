@@ -59,4 +59,21 @@ timeout_sec = 0               # 取消固定总时长上限，改为纯活跃续
 | **Telegram** | `[notifications.telegram]` | 支持原地刷新的实时状态卡片（`editMessageText`）与完成告警。 |
 | **通用 Webhook** | `[notifications.webhook]` | 结构化 JSON POST，适配企微、飞书、Slack、Bark 或自建中转。 |
 
+---
+
+## 4. PR 合入提醒、定时每日汇总与自定义评论解析插件
+
+在 `[inbox]` 段下，`coding-bot` 内置零 Token 的确定性 PR 生命周期监控能力：
+
+```toml
+[inbox]
+enabled = true
+notify_pr_merged = true                  # 追踪中的 PR 合入/关闭时推送 `<repo> #<pr> merged <machine>` 简讯
+daily_digest_time = "19:00"              # 每日定时汇总触发时间（24 小时制 HH:MM，留空关闭）
+daily_digest_timezone = "Asia/Shanghai"  # 可选 IANA 时区（基于标准库 zoneinfo，留空跟随宿主机时区）
+```
+
+- **每日定时 PR 汇总**：每个本地自然日到达 `daily_digest_time` 后自动推送一次（幂等记录在 `state.db`），列出**今日已合入 PR**（提示哪些终端会话 / worktree 可以关闭清理）以及**进行中 PR**（附最新阻塞原因、`coding-bot attach` 与 `resume` 续跑指令）。也可随时执行 `coding-bot digest [--send]` 或在微信私聊发送 `汇总` / `日报` 手动查看。
+- **可插拔 `CommentExtractor` 钩子**：可通过继承 `coding_bot.inbox.CommentExtractor` 并调用 `register_comment_extractor()` 注册自定义确定性解析器，对噪音机器人评论直接 `drop`、对审批/Review/CI 失败评论精准提取有效字段后 `emit`，全程零 LLM 消耗。
+
 完整配置字段及默认值请查阅 [config.example.toml](../../config.example.toml)。

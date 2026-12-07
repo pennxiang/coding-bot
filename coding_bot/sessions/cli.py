@@ -8,6 +8,8 @@ import os
 import socket
 import subprocess
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 
 from coding_bot.sessions.adapters import detect_active_session
@@ -402,6 +404,139 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_watch_row(item: TrackedBranch) -> str:
+    latest = item.latest_session
+    host_label = latest.host_id if latest is not None else "unknown"
+    client_label = latest.client_id if latest is not None else "-"
+    repo_short = item.repo_slug.rsplit("/", 1)[-1]
+    ref = f"{repo_short} #{item.pr_number}" if item.pr_number is not None else f"{repo_short}:{item.branch}"
+    state = (item.pr_state or "branch").strip().lower()
+    title_part = f" — {item.pr_title[:48]}" if item.pr_title else ""
+    return f"  {ref} {state} {host_label} [{client_label}] ({item.branch}){title_part}"
+
+
+def _watch_item_key(item: TrackedBranch) -> str:
+    if item.pr_number is not None:
+        return f"pr:{item.repo_slug.lower()}:{item.pr_number}"
+    return f"br:{item.repo_slug.lower()}:{item.branch}"
+
+
+def _watch_item_sig(item: TrackedBranch) -> tuple[str, int | None, str, str, str]:
+    latest = item.latest_session
+    return (
+        (item.pr_state or "").strip().lower(),
+        item.pr_number,
+        latest.last_head_sha if latest else "",
+        latest.host_id if latest else "unknown",
+        item.updated_at,
+    )
+
+
+def _format_watch_delta(
+    item: TrackedBranch,
+    prev: tuple[str, int | None, str, str, str] | None,
+    *,
+    now_hhmmss: str,
+) -> str:
+    latest = item.latest_session
+    host_label = latest.host_id if latest is not None else "unknown"
+    repo_short = item.repo_slug.rsplit("/", 1)[-1]
+    ref = f"{repo_short} #{item.pr_number}" if item.pr_number is not None else f"{repo_short}:{item.branch}"
+    state = (item.pr_state or "branch").strip().lower()
+    prev_state = prev[0] if prev is not None else ""
+
+    if prev is None:
+        title_s = f" — {item.pr_title[:50]}" if item.pr_title else ""
+        return f"[{now_hhmmss}] 🆕 {ref} {state} {host_label}{title_s}"
+    if state != prev_state and state == "merged":
+        return f"[{now_hhmmss}] 🎉 {ref} merged {host_label} (branch: {item.branch} · 可关闭终端会话)"
+    if state != prev_state and state == "closed":
+        return f"[{now_hhmmss}] 🔒 {ref} closed {host_label} (branch: {item.branch})"
+    if state != prev_state:
+        return f"[{now_hhmmss}] 🔀 {ref} {prev_state or 'branch'}->{state} {host_label}"
+    sha_short = latest.last_head_sha[:7] if (latest and latest.last_head_sha) else ""
+    name_s = f" 「{latest.session_name[:36]}」" if (latest and latest.session_name) else ""
+    sha_part = f" push {sha_short}" if sha_short else " updated"
+    return f"[{now_hhmmss}] 🔄 {ref} {state} {host_label}{sha_part}{name_s}"
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    cfg = _resolve_effective_hook_config(args.hook_config, db_override=args.db or "")
+    sync = SessionSyncService(cfg)
+    host_filter = args.host or ""
+    if getattr(args, "mine", False) and not host_filter:
+        host_filter = cfg.host_id
+    pr_only = not bool(getattr(args, "all_branches", False))
+    interval = max(2, int(getattr(args, "interval", 20)))
+    limit = max(1, int(getattr(args, "limit", 50)))
+
+    scope_parts: list[str] = []
+    scope_parts.append(f"host={host_filter}" if host_filter else "all hosts")
+    if args.repo:
+        scope_parts.append(f"repo={args.repo}")
+    scope_parts.append("all branches" if not pr_only else "PRs")
+    print(
+        f"👀 coding-bot watch ({', '.join(scope_parts)}, interval={interval}s) — Ctrl-C to stop",
+        flush=True,
+    )
+
+    known: dict[str, tuple[str, int | None, str, str, str]] = {}
+    initialized = False
+    was_offline = False
+
+    try:
+        while True:
+            try:
+                items, used_fallback = sync.query_branches(
+                    repo_slug=args.repo or "",
+                    host_id=host_filter,
+                    pr_only=pr_only,
+                    limit=limit,
+                )
+            except TransportError as exc:
+                if not was_offline:
+                    ts = datetime.now().strftime("%H:%M:%S")
+                    print(f"[{ts}] ⚠️ ledger unreachable: {exc}", file=sys.stderr, flush=True)
+                    was_offline = True
+                if getattr(args, "once", False):
+                    return 1
+                time.sleep(interval)
+                continue
+
+            if was_offline:
+                ts = datetime.now().strftime("%H:%M:%S")
+                print(f"[{ts}] ✅ reconnected to session ledger", flush=True)
+                was_offline = False
+
+            if not initialized:
+                if used_fallback:
+                    print("⚠️ Central ledger unreachable; watching local backup ledger.", flush=True)
+                if not items:
+                    print("  (no tracked PRs/branches yet; waiting for updates...)", flush=True)
+                else:
+                    for it in items:
+                        print(_format_watch_row(it), flush=True)
+                for it in items:
+                    known[_watch_item_key(it)] = _watch_item_sig(it)
+                initialized = True
+            else:
+                ts = datetime.now().strftime("%H:%M:%S")
+                for it in reversed(items):
+                    key = _watch_item_key(it)
+                    sig = _watch_item_sig(it)
+                    prev = known.get(key)
+                    if prev != sig:
+                        print(_format_watch_delta(it, prev, now_hhmmss=ts), flush=True)
+                        known[key] = sig
+
+            if getattr(args, "once", False):
+                return 0
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\nStopped watching.", flush=True)
+        return 0
+
+
 def _cmd_attach(args: argparse.Namespace) -> int:
     cfg = _resolve_effective_hook_config(args.hook_config, db_override=args.db or "")
     sync = SessionSyncService(cfg)
@@ -649,6 +784,44 @@ def register_session_subcommands(subparsers: argparse._SubParsersAction) -> None
 
     _configure_attach(sess_sub.add_parser("attach", help="Resume the session that produced a PR/branch"))
     _configure_attach(subparsers.add_parser("attach", help="Shortcut for `coding-bot session attach`"))
+
+    def _configure_watch(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--hook-config", default=str(DEFAULT_HOOK_CONFIG_PATH))
+        parser.add_argument("--db", default="")
+        parser.add_argument("--repo", default="", help="Filter by repo name or owner/repo")
+        parser.add_argument("--host", default="", help="Filter by origin machine host_id")
+        parser.add_argument(
+            "--mine",
+            action="store_true",
+            help="Watch only PRs/branches pushed from the current machine",
+        )
+        parser.add_argument(
+            "--all",
+            dest="all_branches",
+            action="store_true",
+            help="Watch plain branch pushes in addition to bound Pull Requests",
+        )
+        parser.add_argument(
+            "--interval", type=int, default=20, help="Polling interval in seconds (default: 20)"
+        )
+        parser.add_argument("--limit", type=int, default=50)
+        parser.add_argument(
+            "--once", action="store_true", help="Print initial snapshot once and exit"
+        )
+        parser.set_defaults(_session_handler=_cmd_watch)
+
+    _configure_watch(
+        sess_sub.add_parser(
+            "watch",
+            help="Stream live PR merge/close/push updates in terminal or tmux (zero LLM tokens)",
+        )
+    )
+    _configure_watch(
+        subparsers.add_parser(
+            "watch",
+            help="Shortcut for `coding-bot session watch` (live terminal/tmux PR stream)",
+        )
+    )
 
 
 def dispatch_session_command(args: argparse.Namespace) -> int:

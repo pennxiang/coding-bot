@@ -30,16 +30,28 @@ FORGE_EVENT_LABELS: dict[str, str] = {
     "review_changes": "🔴 [Review 要求修改]",
     "review_comment": "📝 [PR Review 意见]",
     "review_requested": "👀 [邀请你 Review]",
+    "approval_blocked": "👀 [待审批]",
     "ci_failed": "❌ [CI 失败]",
     "ci_passed": "✅ [CI 全部通过]",
+    "pr_merged": "🎉 [PR 已合入]",
+    "pr_closed": "🔒 [PR 已关闭]",
+    "daily_digest": "📊 [每日 PR 汇总]",
 }
 
 
 def format_forge_event_text(event: ForgeEvent) -> str:
     """Render a ForgeEvent as a concise, mobile-friendly notification card."""
+    if event.event_type == "daily_digest" and event.summary:
+        return event.summary
     label = FORGE_EVENT_LABELS.get(event.event_type, f"🔔 [{event.event_type}]")
-    repo_short = event.repo_slug.rsplit("/", 1)[-1]
-    lines = [f"{label} {repo_short} #{event.issue_number}"]
+    repo_short = event.repo_slug.rsplit("/", 1)[-1] if event.repo_slug else ""
+    if event.issue_number > 0 and repo_short:
+        header = f"{label} {repo_short} #{event.issue_number}"
+    elif repo_short:
+        header = f"{label} {repo_short}"
+    else:
+        header = label
+    lines = [header]
     if event.item_title:
         title_s = event.item_title[:80] + ("…" if len(event.item_title) > 80 else "")
         lines.append(f"标题：{title_s}")
@@ -60,6 +72,39 @@ def format_forge_event_text(event: ForgeEvent) -> str:
     if event.action_hint:
         lines.append(f"快捷指令：{event.action_hint}")
     return "\n".join(lines)
+
+
+def format_compact_event_line(
+    event: ForgeEvent,
+    *,
+    host_id: str = "",
+    timestamp: str = "",
+) -> str:
+    """Render a concise single-line alert suitable for terminal streams and tmux panes."""
+    repo_short = event.repo_slug.rsplit("/", 1)[-1] if event.repo_slug else "repo"
+    ref = f"{repo_short} #{event.issue_number}" if event.issue_number > 0 else repo_short
+    status_tag = {
+        "pr_merged": "merged",
+        "pr_closed": "closed",
+        "ci_failed": "ci_failed",
+        "ci_passed": "ci_passed",
+        "approval_blocked": "approval",
+        "review_changes": "changes_requested",
+        "review_approved": "approved",
+        "review_comment": "review",
+        "mention": "mention",
+    }.get(event.event_type, event.event_type)
+    parts: list[str] = []
+    if timestamp:
+        parts.append(f"[{timestamp}]")
+    parts.append(ref)
+    parts.append(status_tag)
+    if host_id:
+        parts.append(host_id)
+    summary_first = (event.summary or "").strip().splitlines()[0] if event.summary else ""
+    if summary_first and summary_first != f"{ref} {status_tag} {host_id}".strip():
+        parts.append("— " + summary_first[:80])
+    return " ".join(parts)
 
 
 @dataclass(frozen=True)

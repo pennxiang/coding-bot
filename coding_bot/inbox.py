@@ -8,9 +8,11 @@ import logging
 import re
 import threading
 import time
-from dataclasses import replace
-from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone, tzinfo
+from typing import Any, Callable, Sequence
+from zoneinfo import ZoneInfo
 
 from coding_bot.config import AppConfig, InboxConfig, ProviderConfig, RepoConfig
 from coding_bot.models import (
@@ -55,6 +57,95 @@ _PASSED_STATES = frozenset({"success", "neutral", "skipped"})
 _IGNORED_CHECK_STATES = frozenset({"cancelled", "stale"})
 
 _EVENT_LABELS = FORGE_EVENT_LABELS
+
+
+@dataclass(frozen=True)
+class ExtractedCommentSignal:
+    """Structured result returned by a CommentExtractor plugin.
+
+    ``action`` must be one of:
+    - ``"drop"``: silence the comment as noise (deduped in store, never notified).
+    - ``"emit"``: emit a ForgeEvent using the extracted fields.
+    - ``"passthrough"``: defer to lower-priority extractors or generic rules.
+    """
+
+    action: str
+    event_type: str = ""
+    summary: str = ""
+    details: tuple[str, ...] = ()
+    html_url: str = ""
+    action_hint: str = ""
+
+
+class CommentExtractor(ABC):
+    """Pluggable deterministic comment filter/parser for CI and review bots."""
+
+    name: str = ""
+    priority: int = 100
+
+    @abstractmethod
+    def extract(
+        self,
+        comment: Comment,
+        repo_cfg: RepoConfig,
+        item: IssueOrPR | None,
+    ) -> ExtractedCommentSignal | None:
+        """Return an ExtractedCommentSignal or None to fall through."""
+
+
+_COMMENT_EXTRACTORS: list[CommentExtractor] = []
+_COMMENT_EXTRACTORS_LOCK = threading.Lock()
+
+
+def register_comment_extractor(extractor: CommentExtractor) -> None:
+    """Register (or replace by name) a CommentExtractor ordered by ascending priority."""
+    name = (extractor.name or extractor.__class__.__name__).strip()
+    with _COMMENT_EXTRACTORS_LOCK:
+        _COMMENT_EXTRACTORS[:] = [
+            e for e in _COMMENT_EXTRACTORS if (e.name or e.__class__.__name__).strip() != name
+        ]
+        _COMMENT_EXTRACTORS.append(extractor)
+        _COMMENT_EXTRACTORS.sort(
+            key=lambda e: (int(getattr(e, "priority", 100)), (e.name or e.__class__.__name__))
+        )
+
+
+def unregister_comment_extractor(name: str) -> None:
+    """Remove a registered CommentExtractor by name (no-op if absent)."""
+    target = name.strip()
+    with _COMMENT_EXTRACTORS_LOCK:
+        _COMMENT_EXTRACTORS[:] = [
+            e for e in _COMMENT_EXTRACTORS if (e.name or e.__class__.__name__).strip() != target
+        ]
+
+
+def registered_comment_extractors() -> tuple[CommentExtractor, ...]:
+    """Return a snapshot tuple of currently registered CommentExtractors."""
+    with _COMMENT_EXTRACTORS_LOCK:
+        return tuple(_COMMENT_EXTRACTORS)
+
+
+def _resolve_digest_tz(tz_name: str) -> tuple[tzinfo, str]:
+    """Resolve an IANA timezone name or fall back to the host local timezone."""
+    cleaned = (tz_name or "").strip()
+    if cleaned:
+        return ZoneInfo(cleaned), cleaned
+    local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+    return local_tz, getattr(local_tz, "key", None) or local_tz.tzname(None) or "local"
+
+
+def _parse_iso_utc(raw: str) -> datetime | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        norm = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 def _clean_snippet(text: str, max_len: int = 240) -> str:
@@ -124,6 +215,7 @@ class InboxWatcher:
         providers: dict[str, ForgeProvider],
         notifier: Notifier,
         session_ledger: SessionLedger | None = None,
+        comment_extractors: Sequence[CommentExtractor] | None = None,
         item_cache_ttl_sec: float = 300.0,
         bot_touched_days: int = 30,
         clock: Callable[[], float] = time.time,
@@ -134,6 +226,9 @@ class InboxWatcher:
         self.providers = providers
         self.notifier = notifier
         self.session_ledger = session_ledger
+        self._comment_extractors = (
+            tuple(comment_extractors) if comment_extractors is not None else None
+        )
         self.item_cache_ttl_sec = item_cache_ttl_sec
         self.bot_touched_days = bot_touched_days
         self._clock = clock
@@ -250,7 +345,8 @@ class InboxWatcher:
         if (
             self.session_ledger is None
             or event.issue_number <= 0
-            or event.event_type not in ("ci_failed", "review_changes", "review_comment", "mention")
+            or event.event_type
+            not in ("ci_failed", "approval_blocked", "review_changes", "review_comment", "mention")
         ):
             return event
         try:
@@ -324,6 +420,79 @@ class InboxWatcher:
         item_title = item.title if item is not None else ""
         is_pr = item.is_pr if item is not None else comment.is_pr_hint
         html_url = comment.html_url or (item.html_url if item is not None else "")
+
+        # 0. Pluggable deterministic comment extractors (zero-token custom parsers)
+        extractors = (
+            self._comment_extractors
+            if self._comment_extractors is not None
+            else registered_comment_extractors()
+        )
+        for extractor in extractors:
+            try:
+                signal = extractor.extract(comment, repo_cfg, item)
+            except Exception as exc:
+                logger.warning(
+                    "CommentExtractor '%s' failed on %s #%d comment %s: %s",
+                    extractor.name or extractor.__class__.__name__,
+                    repo_cfg.slug,
+                    comment.issue_number,
+                    comment.id,
+                    exc,
+                )
+                continue
+            if signal is None or signal.action == "passthrough":
+                continue
+            if signal.action == "drop":
+                self._emit_event(
+                    ForgeEvent(
+                        event_type="comment",
+                        repo_key=repo_cfg.repo_key,
+                        repo_slug=repo_cfg.slug,
+                        issue_number=comment.issue_number,
+                        is_pr=is_pr,
+                        item_title=item_title,
+                        author=comment.author,
+                        summary="",
+                        html_url=html_url,
+                        dedupe_key=dedupe_key,
+                        created_at=comment.created_at or utc_now_iso(),
+                    ),
+                    notify=False,
+                )
+                return None
+            if signal.action == "emit":
+                ev_type = signal.event_type or "comment"
+                if ev_type == "ci_failed":
+                    if not (ci_relevant or mentioned) or not self.inbox_cfg.notify_ci_failure:
+                        return None
+                elif ev_type == "ci_passed":
+                    if not (ci_relevant or mentioned) or not self.inbox_cfg.notify_ci_success:
+                        return None
+                elif ev_type == "approval_blocked":
+                    if not (ci_relevant or relevant_item or mentioned):
+                        return None
+                elif ev_type in ("review_changes", "review_comment", "review_approved"):
+                    if not (relevant_item or mentioned) or not self.inbox_cfg.notify_reviews:
+                        return None
+                elif not (relevant_item or ci_relevant or mentioned):
+                    return None
+                ev = ForgeEvent(
+                    event_type=ev_type,
+                    repo_key=repo_cfg.repo_key,
+                    repo_slug=repo_cfg.slug,
+                    issue_number=comment.issue_number,
+                    is_pr=is_pr,
+                    item_title=item_title,
+                    author=comment.author,
+                    summary=signal.summary or _clean_snippet(comment.body, max_len=240),
+                    details=signal.details,
+                    html_url=signal.html_url or html_url,
+                    action_hint=signal.action_hint,
+                    dedupe_key=dedupe_key,
+                    created_at=comment.created_at or utc_now_iso(),
+                )
+                return ev if self._emit_event(ev, notify=True) else None
+
         snippet = _clean_snippet(comment.body, max_len=260)
         if not snippet:
             return None
@@ -487,6 +656,14 @@ class InboxWatcher:
                 emitted += self._check_pr_ci(
                     repo_cfg, provider, pr, is_baseline=is_baseline
                 )
+
+        if self.session_ledger is not None:
+            emitted += self._check_tracked_pr_transitions(
+                repo_cfg,
+                provider,
+                open_pr_numbers={pr.number for pr in open_prs},
+                is_baseline=is_baseline,
+            )
 
         if self.inbox_cfg.notify_reviews or self.inbox_cfg.notify_mentions:
             emitted += self._poll_repo_review_comments(
@@ -994,6 +1171,235 @@ class InboxWatcher:
 
         self._save_ci_state(kv_key, state)
         return emitted
+
+    def _check_tracked_pr_transitions(
+        self,
+        repo_cfg: RepoConfig,
+        provider: ForgeProvider,
+        *,
+        open_pr_numbers: set[int],
+        is_baseline: bool,
+    ) -> int:
+        """Detect tracked open PRs that have been merged or closed and emit concise alerts."""
+        if self.session_ledger is None:
+            return 0
+        try:
+            tracked_open = self.session_ledger.list_branches(
+                repo_slug=repo_cfg.slug,
+                pr_only=True,
+                open_only=True,
+                limit=100,
+            )
+        except Exception as exc:
+            logger.debug("Failed to query tracked open PRs for %s: %s", repo_cfg.slug, exc)
+            return 0
+
+        emitted = 0
+        repo_short = repo_cfg.slug.rsplit("/", 1)[-1]
+        for tb in tracked_open:
+            if tb.pr_number is None or tb.pr_number in open_pr_numbers:
+                continue
+            try:
+                item = provider.get_issue_or_pr(repo_cfg.slug, tb.pr_number)
+            except ProviderError as exc:
+                logger.debug(
+                    "Inbox PR state check failed for %s #%d: %s",
+                    repo_cfg.slug,
+                    tb.pr_number,
+                    exc,
+                )
+                continue
+            new_state = (item.state or "").strip().lower()
+            if new_state == "open" or not new_state:
+                continue
+
+            try:
+                self.session_ledger.bind_pr(
+                    repo_cfg.slug,
+                    tb.branch,
+                    tb.pr_number,
+                    pr_title=item.title or tb.pr_title,
+                    pr_url=item.html_url or tb.pr_url,
+                    pr_state=new_state,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "Failed to update PR state in ledger for %s #%d -> %s: %s",
+                    repo_cfg.slug,
+                    tb.pr_number,
+                    new_state,
+                    exc,
+                )
+
+            if not self.inbox_cfg.notify_pr_merged:
+                continue
+
+            ev_type = "pr_merged" if new_state == "merged" else "pr_closed"
+            status_tag = "merged" if new_state == "merged" else "closed"
+            sess = tb.latest_session
+            host_label = sess.host_id if sess is not None else "unknown"
+            details: list[str] = [f"分支：{tb.branch} · 可关闭对应终端会话或清理 worktree"]
+            if sess is not None and sess.cwd:
+                details.append(f"目录：{sess.cwd}")
+            ev = ForgeEvent(
+                event_type=ev_type,
+                repo_key=repo_cfg.repo_key,
+                repo_slug=repo_cfg.slug,
+                issue_number=tb.pr_number,
+                is_pr=True,
+                item_title=item.title or tb.pr_title,
+                author="",
+                summary=f"{repo_short} #{tb.pr_number} {status_tag} {host_label}",
+                details=tuple(details),
+                html_url=item.html_url or tb.pr_url,
+                dedupe_key=f"pr_state:{repo_cfg.repo_key}:{tb.pr_number}:{new_state}",
+                created_at=item.updated_at or utc_now_iso(),
+            )
+            ok = self._emit_event(ev, notify=not is_baseline)
+            if ok and not is_baseline:
+                emitted += 1
+        return emitted
+
+    def build_daily_digest(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        host_id: str = "",
+    ) -> str:
+        """Build a zero-token daily PR summary (merged cleanup list + active PR resume hints)."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        tz, tz_label = _resolve_digest_tz(self.inbox_cfg.daily_digest_timezone)
+        local_now = now_dt.astimezone(tz)
+        local_day_start_utc = local_now.replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ).astimezone(timezone.utc)
+
+        tracked_prs = (
+            self.session_ledger.list_branches(pr_only=True, host_id=host_id, limit=200)
+            if self.session_ledger is not None
+            else []
+        )
+        merged_today = []
+        closed_today = []
+        open_prs = []
+        for tb in tracked_prs:
+            st = (tb.pr_state or "").strip().lower()
+            if st == "open":
+                open_prs.append(tb)
+            elif st in ("merged", "closed"):
+                updated_dt = _parse_iso_utc(tb.updated_at)
+                if updated_dt is not None and updated_dt >= local_day_start_utc:
+                    if st == "merged":
+                        merged_today.append(tb)
+                    else:
+                        closed_today.append(tb)
+
+        # Index latest actionable blocker per (repo_short_lower, pr_number)
+        blockers: dict[tuple[str, int], dict[str, Any]] = {}
+        try:
+            recent_events = self.store.list_recent_inbox_events(limit=100, only_notified=True)
+        except Exception:
+            recent_events = []
+        blocker_types = {"ci_failed", "approval_blocked", "review_changes", "review_comment"}
+        for row in recent_events:
+            ev_type = str(row.get("event_type") or "")
+            if ev_type not in blocker_types:
+                continue
+            repo_key = str(row.get("repo_key") or "")
+            repo_slug = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
+            repo_short = repo_slug.rsplit("/", 1)[-1].lower()
+            num = int(row.get("issue_number") or 0)
+            if repo_short and num > 0 and (repo_short, num) not in blockers:
+                blockers[(repo_short, num)] = row
+
+        lines = [f"📊 每日 PR 汇总（{local_now.strftime('%Y-%m-%d')} · {tz_label}）"]
+
+        if merged_today:
+            lines.append(f"\n✅ 今日已合入（{len(merged_today)} 个 · 可关闭终端会话/清理分支）：")
+            for tb in merged_today:
+                sess = tb.latest_session
+                host_label = sess.host_id if sess else "unknown"
+                repo_short = tb.repo_slug.rsplit("/", 1)[-1]
+                lines.append(f"• {repo_short} #{tb.pr_number} · {host_label} · {tb.branch}")
+                if tb.pr_title:
+                    title_s = tb.pr_title[:64] + ("…" if len(tb.pr_title) > 64 else "")
+                    lines.append(f"  {title_s}")
+                if sess and sess.cwd:
+                    lines.append(f"  目录：{sess.cwd}")
+        else:
+            lines.append("\n✅ 今日已合入：0 个")
+
+        if closed_today:
+            lines.append(f"\n🔒 今日已关闭（{len(closed_today)} 个）：")
+            for tb in closed_today:
+                sess = tb.latest_session
+                host_label = sess.host_id if sess else "unknown"
+                repo_short = tb.repo_slug.rsplit("/", 1)[-1]
+                lines.append(f"• {repo_short} #{tb.pr_number} · {host_label} · {tb.branch}")
+
+        if open_prs:
+            lines.append(f"\n🔧 进行中 PR（{len(open_prs)} 个 · 附恢复指令）：")
+            for tb in open_prs:
+                sess = tb.latest_session
+                host_label = sess.host_id if sess else "unknown"
+                repo_short = tb.repo_slug.rsplit("/", 1)[-1]
+                lines.append(f"• {repo_short} #{tb.pr_number} · {host_label} · {tb.branch}")
+                if tb.pr_title:
+                    title_s = tb.pr_title[:64] + ("…" if len(tb.pr_title) > 64 else "")
+                    lines.append(f"  {title_s}")
+                blk = blockers.get((repo_short.lower(), int(tb.pr_number or 0)))
+                if blk:
+                    blk_label = _EVENT_LABELS.get(str(blk.get("event_type") or ""), "⚠️")
+                    blk_sum = str(blk.get("summary") or "").splitlines()[0][:72]
+                    lines.append(f"  最新阻塞：{blk_label} {blk_sum}")
+                lines.append(f"  终端接管：coding-bot attach {repo_short}#{tb.pr_number}")
+                lines.append(f"  Bot 续跑：{repo_short} #{tb.pr_number} resume")
+        else:
+            lines.append("\n🔧 进行中 PR：0 个")
+
+        return "\n".join(lines)
+
+    def maybe_send_daily_digest(self, *, now_utc: datetime | None = None) -> bool:
+        """Send the scheduled daily PR digest once per local day after `daily_digest_time`."""
+        if not self.inbox_cfg.enabled:
+            return False
+        sched = (self.inbox_cfg.daily_digest_time or "").strip()
+        if not sched or ":" not in sched:
+            return False
+        try:
+            hh_str, mm_str = sched.split(":", 1)
+            target_h, target_m = int(hh_str), int(mm_str)
+        except ValueError:
+            return False
+
+        now_dt = now_utc or datetime.now(timezone.utc)
+        tz, _ = _resolve_digest_tz(self.inbox_cfg.daily_digest_timezone)
+        local_now = now_dt.astimezone(tz)
+        if (local_now.hour, local_now.minute) < (target_h, target_m):
+            return False
+
+        today_str = local_now.strftime("%Y-%m-%d")
+        kv_key = "inbox_daily_digest_last_date"
+        saved = self.store.get_kv(kv_key)
+        if saved is not None and saved[0] == today_str:
+            return False
+
+        digest_text = self.build_daily_digest(now_utc=now_dt)
+        ev = ForgeEvent(
+            event_type="daily_digest",
+            repo_key="digest:daily",
+            repo_slug="",
+            issue_number=0,
+            is_pr=False,
+            item_title="",
+            author="",
+            summary=digest_text,
+            dedupe_key=f"daily_digest:{today_str}",
+            created_at=now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        self._emit_event(ev, notify=True)
+        self.store.set_kv(kv_key, today_str)
+        return True
 
     def _load_ci_state(self, kv_key: str) -> dict[str, Any]:
         saved = self.store.get_kv(kv_key)

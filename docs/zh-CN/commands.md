@@ -50,6 +50,7 @@ coding-bot install git-hook
 | `coding-bot poll-once` | 执行一次轮询、排空任务队列后退出 | `--config config.toml` |
 | `coding-bot board` | 查看实时任务看板（PR 状态、合并冲突、CI 与 Review 卡点） | `--days 14`、`--limit 30`、`--json`、`--no-remote` |
 | `coding-bot inbox` | 查看最近高信号告警或立刻触发一次 Inbox 轮询 | `--poll`、`--limit 15`、`--json` |
+| `coding-bot digest` | 零 Token 生成今日 PR 汇总（已合入可清理清单 + 未合入 PR 续跑指令），加 `--send` 立即推送 | `--config config.toml`、`--host dev-laptop`、`--send` |
 | `coding-bot usage` | 查看今日 Token 消耗与 `agy` 订阅配额余量 | `--config config.toml` |
 | `coding-bot gc` | 手动执行一次生命周期清理（已关闭 PR 会话、日志、attach worktree） | `--config config.toml` |
 | `coding-bot parse` | 本地测试评论触发解析 | `--repo org/repo --author alice "@coding-bot review"` |
@@ -61,6 +62,7 @@ coding-bot install git-hook
 | 指令 | 用途 | 常用示例 |
 | :--- | :--- | :--- |
 | `coding-bot sessions` | `coding-bot session list` 的快捷方式——查看已登记的 PR/分支会话台账（每个 PR 默认只展示最近一次活跃会话） | `coding-bot sessions --prs --mine`（只看从当前本机推过的 PR）<br>`coding-bot sessions --prs --open --mine`（只看本机未关闭 PR）<br>`coding-bot sessions --host dev-laptop --limit 20` |
+| `coding-bot watch` | 终端/`tmux` 实时零 Token PR 监听流，PR 合入/关闭/新推送时单行输出 `<repo> #<pr> <status> <machine>` | `coding-bot watch`（监听所有机器 PR）<br>`coding-bot watch --mine --interval 15`<br>`coding-bot watch --once` |
 | `coding-bot session sync` | 手动将本机离线备份（`~/.coding-bot/local-sessions.db`）中未同步记录补发给中心机 | `coding-bot session sync` |
 | `coding-bot session prune` | 清理本地单测临时仓或非分支 ref 产生的历史垃圾记录 | `coding-bot session prune` |
 | `coding-bot attach <目标>` | 一键恢复产出该 PR/分支的原会话（主目录切走/脏时自动建隔离 worktree；异机自动 `ssh -t` 跳转） | `coding-bot attach demo-repo#128`<br>`coding-bot attach demo-repo#128 --list`<br>`coding-bot attach demo-repo#128 --dry-run`<br>`coding-bot attach demo-repo#128 --worktree`<br>`coding-bot attach demo-repo#128 --session-id 845bc7` |
@@ -94,7 +96,8 @@ coding-bot install git-hook
 | `status` | 查看运行中与最近任务、今日 Token 消耗 |
 | `board` / `看板` `[天数]` | 实时任务看板摘要 |
 | `inbox` / `消息` `[条数]` | 查看最近高信号提醒 |
-| `sessions` / `会话` `[条数]` | 查看已登记的 PR/分支会话台账 |
+| `sessions` / `会话` `[pr] [open] [机器名] [条数]` | 零 Token 查询 PR/分支会话台账（支持 `会话 pr open`、`会话 dev-laptop` 等组合过滤） |
+| `digest` / `汇总` / `日报` `[机器名]` | 零 Token 查看今日已合入可关闭清单与待处理 PR 续跑指令 |
 | `usage` | 查看今日 Token 与订阅配额余量 |
 | `cancel [仓库] #<编号>` | 取消正在运行的任务 |
 | `<仓库> #<编号> [模式] [说明]` | 手机端直接向 Git 平台派发任务 |

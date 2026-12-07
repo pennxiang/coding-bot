@@ -2132,10 +2132,11 @@ class CodingBotDaemon:
                 "1. status — 查看运行中与最近任务\n"
                 "2. board / 看板 [天数] — 查看任务看板、PR 合入状态与 CI/Review 卡点\n"
                 "3. inbox / 消息 [条数] — 查看最近精选提醒（评论/Review/CI）\n"
-                "4. sessions / 会话 [条数] — 查看已登记的 PR/分支产出机器与会话台账\n"
-                "5. usage — 查看今日 Token 与订阅余量\n"
-                "6. cancel [仓库] #<编号> — 取消任务\n"
-                "7. <仓库> #<编号> [mode] [说明] — 触发 Gitea/GitHub 任务"
+                "4. sessions / 会话 [pr] [open] [机器名] [条数] — 查看 PR/分支会话台账（零 Token）\n"
+                "5. digest / 汇总 / 日报 [机器名] — 查看今日已合入可清理清单与待处理 PR 续跑指令\n"
+                "6. usage — 查看今日 Token 与订阅余量\n"
+                "7. cancel [仓库] #<编号> — 取消任务\n"
+                "8. <仓库> #<编号> [mode] [说明] — 触发 Gitea/GitHub 任务"
                 f"{chat_tip}\n\n"
                 "示例：\n"
                 f"- {sample_repo} #123 ask 分析一下原因\n"
@@ -2154,10 +2155,38 @@ class CodingBotDaemon:
 
         if head in ("sessions", "/sessions", "会话", "台账"):
             limit = 10
-            if len(tokens) >= 2 and tokens[1].isdigit():
-                limit = max(1, min(int(tokens[1]), 30))
-            items = self.session_ledger.list_branches(limit=limit)
+            pr_only = False
+            open_only = False
+            host_filter = ""
+            for tok in tokens[1:]:
+                low = tok.lower()
+                if low in ("pr", "prs", "--prs"):
+                    pr_only = True
+                elif low in ("open", "--open", "进行中", "未合入"):
+                    pr_only = True
+                    open_only = True
+                elif tok.isdigit():
+                    limit = max(1, min(int(tok), 30))
+                elif not host_filter:
+                    host_filter = tok
+            items = self.session_ledger.list_branches(
+                host_id=host_filter,
+                pr_only=pr_only,
+                open_only=open_only,
+                limit=limit,
+            )
             return format_sessions_text(items)
+
+        if head in ("digest", "/digest", "汇总", "日报"):
+            host_filter = tokens[1] if len(tokens) >= 2 else ""
+            watcher = self.inbox_watcher or InboxWatcher(
+                config=self.config,
+                store=self.store,
+                providers={},
+                notifier=self.notifier,
+                session_ledger=self.session_ledger,
+            )
+            return watcher.build_daily_digest(host_id=host_filter)
 
         if head in ("new", "/new", "reset", "/reset", "重置", "新对话"):
             return self._reset_channel_chat_session(msg.channel, msg.user_id)
@@ -2573,6 +2602,11 @@ class CodingBotDaemon:
                         self.inbox_watcher.poll_once()
                     except Exception as exc:
                         logger.exception("Inbox poll error: %s", exc)
+                    if not self._stop_event.is_set() and self.config.inbox.daily_digest_time:
+                        try:
+                            self.inbox_watcher.maybe_send_daily_digest()
+                        except Exception as exc:
+                            logger.exception("Daily digest error: %s", exc)
 
                 if self._stop_event.is_set():
                     break

@@ -297,13 +297,16 @@ class GiteaProvider(ForgeProvider):
         head_repo = head.get("repo") or {}
         base_repo = base.get("repo") or {}
         title = str(pr.get("title") or "")
+        raw_state = str(pr.get("state") or "open").strip().lower()
+        is_merged = bool(pr.get("merged")) or bool(pr.get("merged_at"))
+        pr_state = "merged" if (raw_state == "closed" and is_merged) else (raw_state or "open")
         return IssueOrPR(
             number=int(pr.get("number", fallback_num)),
             title=title,
             body=str(pr.get("body") or ""),
             author=str(user.get("login") or user.get("username") or ""),
             is_pr=True,
-            state=str(pr.get("state") or "open"),
+            state=pr_state,
             html_url=str(pr.get("html_url") or ""),
             head_branch=str(head.get("ref") or ""),
             head_sha=str(head.get("sha") or ""),

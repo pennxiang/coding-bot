@@ -2,14 +2,34 @@
 
 from __future__ import annotations
 
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
-from coding_bot.config import InboxConfig, ProviderConfig, RepoConfig, WeixinConfig
+from coding_bot.cli import main as cli_main
+from coding_bot.config import (
+    ConfigError,
+    InboxConfig,
+    ProviderConfig,
+    RepoConfig,
+    WeixinConfig,
+    load_config,
+)
 from coding_bot.daemon import CodingBotDaemon
-from coding_bot.inbox import InboxWatcher, format_inbox_history_text
+from coding_bot.inbox import (
+    CommentExtractor,
+    ExtractedCommentSignal,
+    InboxWatcher,
+    format_inbox_history_text,
+    register_comment_extractor,
+    registered_comment_extractors,
+    unregister_comment_extractor,
+)
+from coding_bot.sessions import PushRecord, SessionLedger
 from coding_bot.models import (
     CheckStatus,
     Comment,
@@ -613,6 +633,298 @@ class InboxWatcherTests(unittest.TestCase):
                 self.assertEqual(notifier.events[-1].issue_number, 303)
             finally:
                 store.close()
+
+    def test_comment_extractor_drop_emit_passthrough_and_registry(self) -> None:
+        class _DemoExtractor(CommentExtractor):
+            name = "demo_test_extractor"
+            priority = 10
+
+            def extract(self, comment, repo_cfg, item):
+                if "<!-- noise-marker -->" in comment.body:
+                    return ExtractedCommentSignal(action="drop")
+                if "<!-- approval-marker -->" in comment.body:
+                    return ExtractedCommentSignal(
+                        action="emit",
+                        event_type="approval_blocked",
+                        summary="缺少审批：bob、carol",
+                        details=("规则：core/config.py",),
+                        html_url="https://git.example.com/comment/2",
+                    )
+                return ExtractedCommentSignal(action="passthrough")
+
+        ext = _DemoExtractor()
+        register_comment_extractor(ext)
+        try:
+            self.assertIn(ext, registered_comment_extractors())
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                cfg = self._make_cfg(tmp_path)
+                store = StateStore(tmp_path / "state.db")
+                provider = _FakeInboxProvider()
+                notifier = _RecordingNotifier()
+                try:
+                    provider.items[50] = IssueOrPR(
+                        number=50,
+                        title="Add feature X",
+                        body="",
+                        author="alice",
+                        is_pr=True,
+                        state="open",
+                        html_url="https://git.example.com/acme/demo-repo/pulls/50",
+                    )
+                    watcher = InboxWatcher(
+                        config=cfg,
+                        store=store,
+                        providers={"gitea": provider},
+                        notifier=notifier,
+                    )
+                    repo_cfg = cfg.repos[0]
+                    prov_cfg = cfg.providers[repo_cfg.provider]
+
+                    # 1. Noise marker is dropped and deduped
+                    c_noise = Comment("c-n1", "ci-bot", "<!-- noise-marker --> queued", "2026-12-07T01:00:00Z", "2026-12-07T01:00:00Z", 50)
+                    self.assertIsNone(watcher.handle_comment(repo_cfg, prov_cfg, provider, c_noise))
+                    self.assertTrue(store.is_inbox_seen(f"comment:{repo_cfg.repo_key}:c-n1"))
+
+                    # 2. Custom approval marker emits structured approval_blocked alert
+                    c_app = Comment("c-a1", "ci-bot", "<!-- approval-marker --> missing", "2026-12-07T01:01:00Z", "2026-12-07T01:01:00Z", 50)
+                    ev = watcher.handle_comment(repo_cfg, prov_cfg, provider, c_app)
+                    self.assertIsNotNone(ev)
+                    assert ev is not None
+                    self.assertEqual(ev.event_type, "approval_blocked")
+                    self.assertIn("bob、carol", ev.summary)
+                    self.assertEqual(ev.html_url, "https://git.example.com/comment/2")
+
+                    # 3. Passthrough falls back to standard comment handling
+                    c_human = Comment("c-h1", "bob", "Looks good overall!", "2026-12-07T01:02:00Z", "2026-12-07T01:02:00Z", 50)
+                    ev2 = watcher.handle_comment(repo_cfg, prov_cfg, provider, c_human)
+                    self.assertIsNotNone(ev2)
+                    assert ev2 is not None
+                    self.assertEqual(ev2.event_type, "comment")
+                finally:
+                    store.close()
+        finally:
+            unregister_comment_extractor("demo_test_extractor")
+            self.assertNotIn(ext, registered_comment_extractors())
+
+    def test_pr_merge_transition_daily_digest_and_watch_plus_wechat_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = self._make_cfg(
+                tmp_path,
+                daily_digest_time="19:00",
+                daily_digest_timezone="Asia/Shanghai",
+                notify_pr_merged=True,
+            )
+            store = StateStore(tmp_path / "state.db")
+            ledger = SessionLedger(store.db_path)
+            provider = _FakeInboxProvider()
+            notifier = _RecordingNotifier()
+            try:
+                # Track two PRs from two machines
+                ledger.record_push(
+                    PushRecord(
+                        repo_slug="acme/demo-repo",
+                        branch="feat/merged-pr",
+                        head_sha="aaa1111",
+                        host_id="dev-laptop",
+                        ssh_target="dev-laptop",
+                        client_id="claude-cli",
+                        session_id="sess-m1",
+                        session_name="Ship feature A",
+                        cwd="/work/demo-a",
+                        resumable=True,
+                    ),
+                    mark_synced=True,
+                )
+                ledger.record_push(
+                    PushRecord(
+                        repo_slug="acme/demo-repo",
+                        branch="feat/open-pr",
+                        head_sha="bbb2222",
+                        host_id="bot-server",
+                        ssh_target="bot-server",
+                        client_id="claude-cli",
+                        session_id="sess-o2",
+                        session_name="WIP feature B",
+                        cwd="/work/demo-b",
+                        resumable=True,
+                    ),
+                    mark_synced=True,
+                )
+                pr1 = IssueOrPR(
+                    number=101,
+                    title="Ship feature A",
+                    body="",
+                    author="alice",
+                    is_pr=True,
+                    state="open",
+                    head_branch="feat/merged-pr",
+                    head_sha="aaa1111",
+                    html_url="https://git.example.com/acme/demo-repo/pulls/101",
+                )
+                pr2 = IssueOrPR(
+                    number=102,
+                    title="WIP feature B",
+                    body="",
+                    author="alice",
+                    is_pr=True,
+                    state="open",
+                    head_branch="feat/open-pr",
+                    head_sha="bbb2222",
+                    html_url="https://git.example.com/acme/demo-repo/pulls/102",
+                )
+                provider.open_prs = [pr1, pr2]
+                provider.items[101] = pr1
+                provider.items[102] = pr2
+
+                watcher = InboxWatcher(
+                    config=cfg,
+                    store=store,
+                    providers={"gitea": provider},
+                    notifier=notifier,
+                    session_ledger=ledger,
+                )
+                # Baseline binds both open PRs silently
+                watcher.poll_once()
+                self.assertEqual(notifier.events, [])
+
+                # PR #101 merges -> disappears from open_prs, get_issue_or_pr reports state="merged"
+                provider.open_prs = [pr2]
+                provider.items[101] = replace(pr1, state="merged", updated_at="2026-12-07T09:00:00Z")
+                emitted = watcher.poll_once()
+                self.assertEqual(emitted, 1)
+                merged_events = [e for e in notifier.events if e.event_type == "pr_merged"]
+                self.assertEqual(len(merged_events), 1)
+                self.assertIn("demo-repo #101 merged dev-laptop", merged_events[0].summary)
+
+                # Ledger updated pr_state -> merged
+                tb101 = ledger.get_by_repo_pr("acme/demo-repo", 101)
+                self.assertIsNotNone(tb101)
+                assert tb101 is not None
+                self.assertEqual(tb101.pr_state, "merged")
+
+                # Daily digest timezone schedule:
+                # 10:30 UTC == 18:30 Asia/Shanghai (< 19:00 -> do not fire yet)
+                before_dt = datetime(2026, 12, 7, 10, 30, tzinfo=timezone.utc)
+                self.assertFalse(watcher.maybe_send_daily_digest(now_utc=before_dt))
+
+                # 11:05 UTC == 19:05 Asia/Shanghai (>= 19:00 -> fires once)
+                after_dt = datetime(2026, 12, 7, 11, 5, tzinfo=timezone.utc)
+                self.assertTrue(watcher.maybe_send_daily_digest(now_utc=after_dt))
+                # Same local calendar day -> deduped (does not fire twice)
+                self.assertFalse(watcher.maybe_send_daily_digest(now_utc=after_dt))
+
+                digest_events = [e for e in notifier.events if e.event_type == "daily_digest"]
+                self.assertEqual(len(digest_events), 1)
+                digest_text = format_forge_event_text(digest_events[0])
+                self.assertIn("demo-repo #101", digest_text)
+                self.assertIn("dev-laptop", digest_text)
+                self.assertIn("demo-repo #102", digest_text)
+                self.assertIn("coding-bot attach demo-repo#102", digest_text)
+                self.assertIn("demo-repo #102 resume", digest_text)
+
+                # `coding-bot watch --once` streams compact PR list cleanly
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(
+                        [
+                            "watch",
+                            "--hook-config",
+                            str(tmp_path / "missing-hook.toml"),
+                            "--db",
+                            str(store.db_path),
+                            "--once",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                watch_out = buf.getvalue()
+                self.assertIn("demo-repo #101 merged dev-laptop", watch_out)
+                self.assertIn("demo-repo #102 open bot-server", watch_out)
+
+                # WeChat zero-token commands: `会话 pr open`, `会话 dev-laptop`, `汇总`
+                daemon = CodingBotDaemon(
+                    cfg,
+                    store=store,
+                    git_mgr=FakeGitMgr(tmp_path),
+                    provider_factory=lambda _pcfg, _tok: provider,
+                    runner_factory=lambda _b, _a, _w: FakeRunner(_b, []),
+                    token_resolver=lambda _pcfg: "tok",
+                    notifier=notifier,
+                    channels=[],
+                    start_workers=False,
+                )
+                try:
+                    reply_open = daemon.handle_weixin_message(
+                        WeixinMessage(msg_id="m1", from_user_id="u1", text="会话 pr open", context_token="ctx", raw={})
+                    )
+                    self.assertIn("#102", reply_open)
+                    self.assertNotIn("#101", reply_open)
+
+                    reply_host = daemon.handle_weixin_message(
+                        WeixinMessage(msg_id="m2", from_user_id="u1", text="会话 dev-laptop", context_token="ctx", raw={})
+                    )
+                    self.assertIn("#101", reply_host)
+                    self.assertNotIn("#102", reply_host)
+
+                    reply_digest = daemon.handle_weixin_message(
+                        WeixinMessage(msg_id="m3", from_user_id="u1", text="汇总", context_token="ctx", raw={})
+                    )
+                    self.assertIn("每日 PR 汇总", reply_digest)
+                    self.assertIn("demo-repo #102", reply_digest)
+                finally:
+                    daemon.stop()
+            finally:
+                ledger.close()
+
+    def test_inbox_digest_config_validation(self) -> None:
+        base_toml = """
+[general]
+triggers = ["@bot"]
+reply_marker = "<!-- bot -->"
+default_backend = "agy"
+default_effort = "high"
+work_root = "/tmp/coding-bot-test"
+
+[providers.gitea]
+type = "gitea"
+base_url = "https://git.example.com"
+allowed_users = ["alice"]
+token_env = "TOK"
+
+[[repos]]
+provider = "gitea"
+slug = "acme/demo"
+
+[agents.agy]
+bin = "agy"
+default_model = "m"
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "cfg.toml"
+            p.write_text(
+                base_toml
+                + '\n[inbox]\nenabled = true\ndaily_digest_time = "19:30"\ndaily_digest_timezone = "Asia/Shanghai"\n',
+                encoding="utf-8",
+            )
+            loaded = load_config(p)
+            assert loaded.inbox is not None
+            self.assertEqual(loaded.inbox.daily_digest_time, "19:30")
+            self.assertEqual(loaded.inbox.daily_digest_timezone, "Asia/Shanghai")
+
+            p.write_text(
+                base_toml + '\n[inbox]\nenabled = true\ndaily_digest_time = "25:00"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(p)
+
+            p.write_text(
+                base_toml + '\n[inbox]\nenabled = true\ndaily_digest_timezone = "Mars/Olympus"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_config(p)
 
 
 if __name__ == "__main__":
