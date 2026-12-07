@@ -366,15 +366,15 @@ class InboxWatcher:
 
     def _emit_event(self, event: ForgeEvent, *, notify: bool = True) -> bool:
         """Persist dedupe record and push via unified Notifier if newly recorded and `notify=True`."""
-        inserted = self.store.record_inbox_event(event, notified=notify)
+        final_event = self._enrich_with_session_hint(event) if notify else event
+        inserted = self.store.record_inbox_event(final_event, notified=notify)
         if not inserted:
             return False
         if notify:
-            enriched = self._enrich_with_session_hint(event)
             try:
-                self.notifier.on_forge_event(enriched)
+                self.notifier.on_forge_event(final_event)
             except Exception as exc:
-                logger.warning("Inbox notifier failed for %s: %s", event.dedupe_key, exc)
+                logger.warning("Inbox notifier failed for %s: %s", final_event.dedupe_key, exc)
         return True
 
     def handle_comment(
@@ -1265,6 +1265,8 @@ class InboxWatcher:
         *,
         now_utc: datetime | None = None,
         host_id: str = "",
+        state: str = "all",
+        repo_slug: str = "",
     ) -> str:
         """Build a zero-token daily PR summary (merged cleanup list + active PR resume hints)."""
         now_dt = now_utc or datetime.now(timezone.utc)
@@ -1274,8 +1276,17 @@ class InboxWatcher:
             hour=0, minute=0, second=0, microsecond=0
         ).astimezone(timezone.utc)
 
+        state_norm = (state or "all").strip().lower()
+        if state_norm not in ("all", "open", "merged"):
+            state_norm = "all"
+
         tracked_prs = (
-            self.session_ledger.list_branches(pr_only=True, host_id=host_id, limit=200)
+            self.session_ledger.list_branches(
+                repo_slug=repo_slug,
+                pr_only=True,
+                host_id=host_id,
+                limit=200,
+            )
             if self.session_ledger is not None
             else []
         )
@@ -1306,56 +1317,66 @@ class InboxWatcher:
             if ev_type not in blocker_types:
                 continue
             repo_key = str(row.get("repo_key") or "")
-            repo_slug = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
-            repo_short = repo_slug.rsplit("/", 1)[-1].lower()
+            ev_repo_slug = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
+            repo_short = ev_repo_slug.rsplit("/", 1)[-1].lower()
             num = int(row.get("issue_number") or 0)
             if repo_short and num > 0 and (repo_short, num) not in blockers:
                 blockers[(repo_short, num)] = row
 
-        lines = [f"📊 每日 PR 汇总（{local_now.strftime('%Y-%m-%d')} · {tz_label}）"]
+        filter_tags: list[str] = []
+        if state_norm != "all":
+            filter_tags.append(f"state={state_norm}")
+        if repo_slug:
+            filter_tags.append(f"repo={repo_slug}")
+        if host_id:
+            filter_tags.append(f"host={host_id}")
+        filter_suffix = f" · {', '.join(filter_tags)}" if filter_tags else ""
+        lines = [f"📊 每日 PR 汇总（{local_now.strftime('%Y-%m-%d')} · {tz_label}{filter_suffix}）"]
 
-        if merged_today:
-            lines.append(f"\n✅ 今日已合入（{len(merged_today)} 个 · 可关闭终端会话/清理分支）：")
-            for tb in merged_today:
-                sess = tb.latest_session
-                host_label = sess.host_id if sess else "unknown"
-                repo_short = tb.repo_slug.rsplit("/", 1)[-1]
-                lines.append(f"• {repo_short} #{tb.pr_number} · {host_label} · {tb.branch}")
-                if tb.pr_title:
-                    title_s = tb.pr_title[:64] + ("…" if len(tb.pr_title) > 64 else "")
-                    lines.append(f"  {title_s}")
-                if sess and sess.cwd:
-                    lines.append(f"  目录：{sess.cwd}")
-        else:
-            lines.append("\n✅ 今日已合入：0 个")
+        if state_norm in ("all", "merged"):
+            if merged_today:
+                lines.append(f"\n✅ 今日已合入（{len(merged_today)} 个 · 可关闭终端会话/清理分支）：")
+                for tb in merged_today:
+                    sess = tb.latest_session
+                    host_label = sess.host_id if sess else "unknown"
+                    repo_short = tb.repo_slug.rsplit("/", 1)[-1]
+                    lines.append(f"• {repo_short} #{tb.pr_number} · {host_label} · {tb.branch}")
+                    if tb.pr_title:
+                        title_s = tb.pr_title[:64] + ("…" if len(tb.pr_title) > 64 else "")
+                        lines.append(f"  {title_s}")
+                    if sess and sess.cwd:
+                        lines.append(f"  目录：{sess.cwd}")
+            else:
+                lines.append("\n✅ 今日已合入：0 个")
 
-        if closed_today:
-            lines.append(f"\n🔒 今日已关闭（{len(closed_today)} 个）：")
-            for tb in closed_today:
-                sess = tb.latest_session
-                host_label = sess.host_id if sess else "unknown"
-                repo_short = tb.repo_slug.rsplit("/", 1)[-1]
-                lines.append(f"• {repo_short} #{tb.pr_number} · {host_label} · {tb.branch}")
+            if closed_today:
+                lines.append(f"\n🔒 今日已关闭（{len(closed_today)} 个）：")
+                for tb in closed_today:
+                    sess = tb.latest_session
+                    host_label = sess.host_id if sess else "unknown"
+                    repo_short = tb.repo_slug.rsplit("/", 1)[-1]
+                    lines.append(f"• {repo_short} #{tb.pr_number} · {host_label} · {tb.branch}")
 
-        if open_prs:
-            lines.append(f"\n🔧 进行中 PR（{len(open_prs)} 个 · 附恢复指令）：")
-            for tb in open_prs:
-                sess = tb.latest_session
-                host_label = sess.host_id if sess else "unknown"
-                repo_short = tb.repo_slug.rsplit("/", 1)[-1]
-                lines.append(f"• {repo_short} #{tb.pr_number} · {host_label} · {tb.branch}")
-                if tb.pr_title:
-                    title_s = tb.pr_title[:64] + ("…" if len(tb.pr_title) > 64 else "")
-                    lines.append(f"  {title_s}")
-                blk = blockers.get((repo_short.lower(), int(tb.pr_number or 0)))
-                if blk:
-                    blk_label = _EVENT_LABELS.get(str(blk.get("event_type") or ""), "⚠️")
-                    blk_sum = str(blk.get("summary") or "").splitlines()[0][:72]
-                    lines.append(f"  最新阻塞：{blk_label} {blk_sum}")
-                lines.append(f"  终端接管：coding-bot attach {repo_short}#{tb.pr_number}")
-                lines.append(f"  Bot 续跑：{repo_short} #{tb.pr_number} resume")
-        else:
-            lines.append("\n🔧 进行中 PR：0 个")
+        if state_norm in ("all", "open"):
+            if open_prs:
+                lines.append(f"\n🔧 进行中 PR（{len(open_prs)} 个 · 附恢复指令）：")
+                for tb in open_prs:
+                    sess = tb.latest_session
+                    host_label = sess.host_id if sess else "unknown"
+                    repo_short = tb.repo_slug.rsplit("/", 1)[-1]
+                    lines.append(f"• {repo_short} #{tb.pr_number} · {host_label} · {tb.branch}")
+                    if tb.pr_title:
+                        title_s = tb.pr_title[:64] + ("…" if len(tb.pr_title) > 64 else "")
+                        lines.append(f"  {title_s}")
+                    blk = blockers.get((repo_short.lower(), int(tb.pr_number or 0)))
+                    if blk:
+                        blk_label = _EVENT_LABELS.get(str(blk.get("event_type") or ""), "⚠️")
+                        blk_sum = str(blk.get("summary") or "").splitlines()[0][:72]
+                        lines.append(f"  最新阻塞：{blk_label} {blk_sum}")
+                    lines.append(f"  终端接管：coding-bot attach {repo_short}#{tb.pr_number}")
+                    lines.append(f"  Bot 续跑：{repo_short} #{tb.pr_number} resume")
+            else:
+                lines.append("\n🔧 进行中 PR：0 个")
 
         return "\n".join(lines)
 

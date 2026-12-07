@@ -50,7 +50,7 @@ coding-bot install git-hook
 | `coding-bot poll-once` | Run one poll pass, drain queued jobs, and exit | `--config config.toml` |
 | `coding-bot board` | Show live Task Board (PR state, merge conflicts, CI & review blockers) | `--days 14`, `--limit 30`, `--json`, `--no-remote` |
 | `coding-bot inbox` | Show recent high-signal forge alerts or trigger an immediate poll | `--poll`, `--limit 15`, `--json` |
-| `coding-bot digest` | Print (or push via `--send`) the zero-token daily PR summary with cleanup & resume hints | `--config config.toml`, `--host dev-laptop`, `--send` |
+| `coding-bot digest` | Print (or push via `--send`) the zero-token daily PR summary with cleanup & resume hints | `--state all\|open\|merged`, `--repo my-repo`, `--host dev-laptop`, `--send` |
 | `coding-bot usage` | Show daily token totals and `agy` subscription quota | `--config config.toml` |
 | `coding-bot gc` | Run one manual lifecycle GC pass (closed PR sessions, logs, attach worktrees) | `--config config.toml` |
 | `coding-bot parse` | Dry-run parse a Git comment locally | `--repo org/repo --author alice "@coding-bot review"` |
@@ -62,7 +62,7 @@ coding-bot install git-hook
 | Command | Purpose | Examples |
 | :--- | :--- | :--- |
 | `coding-bot sessions` | Shortcut for `coding-bot session list` — list tracked PR/branch sessions (each PR shows its latest session) | `coding-bot sessions --prs --mine` (only PRs pushed from this machine)<br>`coding-bot sessions --prs --open --mine`<br>`coding-bot sessions --host dev-laptop --limit 20` |
-| `coding-bot watch` | Live zero-token terminal/tmux PR stream printing concise 1-line updates on PR merge/close/push (`<repo> #<pr> <status> <host>`) | `coding-bot watch`<br>`coding-bot watch --mine --interval 15`<br>`coding-bot watch --once` |
+| `coding-bot watch` | Live zero-token LAN/local terminal & `tmux` stream of PR merge/close/push events + real-time inbox alerts (auto-reconnects with zero missed events; `--notify` enables native macOS/Linux desktop popups) | `coding-bot watch --notify`<br>`coding-bot watch --mine --interval 15`<br>`coding-bot watch --repo my-repo --recent-events 5`<br>`coding-bot watch --once` |
 | `coding-bot session sync` | Replay unsynced records from `~/.coding-bot/local-sessions.db` to central host | `coding-bot session sync` |
 | `coding-bot session prune` | Remove junk records from local-filesystem unit-test pushes or non-branch refs | `coding-bot session prune` |
 | `coding-bot attach <target>` | Resume the session that produced a PR or branch (isolated worktree if main dir moved/dirty, or `ssh -t` hop if remote) | `coding-bot attach demo-repo#128`<br>`coding-bot attach demo-repo#128 --list`<br>`coding-bot attach demo-repo#128 --dry-run`<br>`coding-bot attach demo-repo#128 --worktree`<br>`coding-bot attach demo-repo#128 --session-id 845bc7` |
@@ -98,7 +98,7 @@ Syntax:
 | `board` / `看板` `[days]` | Live Task Board summary |
 | `inbox` / `消息` `[limit]` | Recent high-signal alerts |
 | `sessions` / `会话` `[pr] [open] [host] [limit]` | Zero-token tracked PR/branch ledger (e.g. `会话 pr open`, `会话 dev-laptop`) |
-| `digest` / `汇总` / `日报` `[host]` | Zero-token daily PR summary (merged cleanup list + active PR attach/resume hints) |
+| `digest` / `汇总` / `日报` `[open\|merged] [repo] [host]` | Zero-token daily PR summary (e.g. `日报 open`, `日报 merged my-repo`) |
 | `usage` | Daily token usage & subscription quota |
 | `cancel [repo] #<num>` | Cancel an active job |
 | `<repo> #<num> [mode] [prompt]` | Dispatch a Git forge task from mobile |

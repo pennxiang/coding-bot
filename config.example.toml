@@ -85,6 +85,18 @@ timeout_sec = 7200
 # # webhook_url_keychain = "coding-bot-welink"
 # events = ["finished", "failed", "quota_warning", "forge_event"]
 # max_chars = 2000
+#
+# [notifications.bark]
+# # Self-hosted local Bark push server (iOS/macOS, zero open ports, optional AES-256-CBC E2EE):
+# server_url = "http://127.0.0.1:8080"
+# device_key_env = "CODING_BOT_BARK_DEVICE_KEY"
+# # device_key_keychain = "coding-bot-bark-key"
+# # Optional AES-128/192/256-CBC encryption (16/24/32-byte key; APNs only sees ciphertext):
+# encryption_key_env = "CODING_BOT_BARK_AES_KEY"
+# # encryption_key_keychain = "coding-bot-bark-aes"
+# group = "coding-bot"
+# level = "active"                    # active | timeSensitive | passive | critical
+# events = ["finished", "failed", "quota_warning", "forge_event"]
 
 # ---- Optional High-Signal Gitea/GitHub Inbox Watcher (Comments / PR Reviews / CI) ----
 # Filters out forge noise and pushes only events relevant to you (your PRs/Issues, assigned,

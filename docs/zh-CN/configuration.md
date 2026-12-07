@@ -56,6 +56,7 @@ timeout_sec = 0               # 取消固定总时长上限，改为纯活跃续
 | :--- | :--- | :--- |
 | **微信 ClawBot** | `[weixin]` | 双向私聊指令 + 只读自由问答 + **离线补发队列**（`context_token` 过期被拒 `ret=-2` 时，最多暂存 20 条 24h 内高信号通知到 `weixin-state.json`，下次发任意微信消息自动打包补发）。 |
 | **华为 WeLink** | `[notifications.welink]` | 原生群机器人 Webhook（`messageType="text"`），支持 `webhook_url_env` / `webhook_url_keychain`、超长自动分片（`max_chars = 2000`）与日志 Token 脱敏。 |
+| **Bark（iOS/macOS）** | `[notifications.bark]` | 支持本机自部署 `bark-server`（`http://127.0.0.1:8080`，零公网端口）+ 可选 **AES-128/192/256-CBC 端到端加密**（调用系统 `openssl`，密钥走 env/Keychain），苹果 APNs 仅转发密文。 |
 | **Telegram** | `[notifications.telegram]` | 支持原地刷新的实时状态卡片（`editMessageText`）与完成告警。 |
 | **通用 Webhook** | `[notifications.webhook]` | 结构化 JSON POST，适配企微、飞书、Slack、Bark 或自建中转。 |
 

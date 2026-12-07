@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -98,6 +99,7 @@ class StateStore:
                     title TEXT NOT NULL,
                     author TEXT NOT NULL,
                     summary TEXT NOT NULL,
+                    details_json TEXT NOT NULL DEFAULT '[]',
                     html_url TEXT NOT NULL,
                     notified INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
@@ -126,6 +128,14 @@ class StateStore:
             for col_name, ddl in migrations.items():
                 if col_name not in cols:
                     self._conn.execute(ddl)
+            inbox_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(inbox_events)").fetchall()
+            }
+            if "details_json" not in inbox_cols:
+                self._conn.execute(
+                    "ALTER TABLE inbox_events ADD COLUMN details_json TEXT NOT NULL DEFAULT '[]';"
+                )
             self._conn.commit()
 
     def close(self) -> None:
@@ -472,13 +482,14 @@ class StateStore:
         if not dedupe_key:
             return False
         created = event.created_at or utc_now_iso()
+        details_json = json.dumps(list(event.details or ()), ensure_ascii=False)
         with self._lock:
             cur = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO inbox_events (
                     dedupe_key, event_type, repo_key, issue_number,
-                    title, author, summary, html_url, notified, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, author, summary, details_json, html_url, notified, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     dedupe_key,
@@ -488,6 +499,7 @@ class StateStore:
                     event.item_title,
                     event.author,
                     event.summary,
+                    details_json,
                     event.html_url,
                     1 if notified else 0,
                     created,
@@ -495,6 +507,29 @@ class StateStore:
             )
             self._conn.commit()
             return cur.rowcount > 0
+
+    @staticmethod
+    def _row_to_inbox_dict(r: sqlite3.Row) -> dict[str, Any]:
+        raw_details = str(r["details_json"] or "[]")
+        try:
+            parsed = json.loads(raw_details)
+            details = [str(x) for x in parsed if str(x).strip()] if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            details = []
+        return {
+            "id": int(r["id"]),
+            "dedupe_key": str(r["dedupe_key"]),
+            "event_type": str(r["event_type"]),
+            "repo_key": str(r["repo_key"]),
+            "issue_number": int(r["issue_number"]),
+            "title": str(r["title"]),
+            "author": str(r["author"]),
+            "summary": str(r["summary"]),
+            "details": details,
+            "html_url": str(r["html_url"]),
+            "notified": bool(r["notified"]),
+            "created_at": str(r["created_at"]),
+        }
 
     def list_recent_inbox_events(
         self,
@@ -507,30 +542,76 @@ class StateStore:
         with self._lock:
             rows = self._conn.execute(
                 f"""
-                SELECT dedupe_key, event_type, repo_key, issue_number,
-                       title, author, summary, html_url, notified, created_at
+                SELECT rowid AS id, dedupe_key, event_type, repo_key, issue_number,
+                       title, author, summary, details_json, html_url, notified, created_at
                 FROM inbox_events
                 {where_sql}
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, rowid DESC
                 LIMIT ?
                 """,
                 (max(1, int(limit)),),
             ).fetchall()
-            return [
-                {
-                    "dedupe_key": str(r["dedupe_key"]),
-                    "event_type": str(r["event_type"]),
-                    "repo_key": str(r["repo_key"]),
-                    "issue_number": int(r["issue_number"]),
-                    "title": str(r["title"]),
-                    "author": str(r["author"]),
-                    "summary": str(r["summary"]),
-                    "html_url": str(r["html_url"]),
-                    "notified": bool(r["notified"]),
-                    "created_at": str(r["created_at"]),
-                }
-                for r in rows
-            ]
+            return [self._row_to_inbox_dict(r) for r in rows]
+
+    def list_inbox_events_since(
+        self,
+        *,
+        since_id: int = 0,
+        repo_slug: str = "",
+        limit: int = 50,
+        only_notified: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Return inbox events ordered oldest-first (by SQLite rowid) for incremental streaming.
+
+        When ``since_id <= 0``, returns the most recent ``limit`` events ordered chronologically
+        so a newly attached watcher gets recent context and the latest cursor ID.
+        """
+        clauses: list[str] = []
+        params: list[object] = []
+        if only_notified:
+            clauses.append("notified = 1")
+        if since_id > 0:
+            clauses.append("rowid > ?")
+            params.append(int(since_id))
+        repo_clean = (repo_slug or "").strip().lower()
+        if repo_clean:
+            if "/" in repo_clean:
+                clauses.append("(LOWER(repo_key) = ? OR LOWER(repo_key) LIKE ?)")
+                params.extend([repo_clean, f"%:{repo_clean}"])
+            else:
+                clauses.append(
+                    "(LOWER(repo_key) = ? OR LOWER(repo_key) LIKE ? OR LOWER(repo_key) LIKE ?)"
+                )
+                params.extend([repo_clean, f"%/{repo_clean}", f"%:{repo_clean}"])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, int(limit))
+        with self._lock:
+            if since_id > 0:
+                rows = self._conn.execute(
+                    f"""
+                    SELECT rowid AS id, dedupe_key, event_type, repo_key, issue_number,
+                           title, author, summary, details_json, html_url, notified, created_at
+                    FROM inbox_events
+                    {where_sql}
+                    ORDER BY rowid ASC
+                    LIMIT ?
+                    """,
+                    [*params, lim],
+                ).fetchall()
+                return [self._row_to_inbox_dict(r) for r in rows]
+
+            rows = self._conn.execute(
+                f"""
+                SELECT rowid AS id, dedupe_key, event_type, repo_key, issue_number,
+                       title, author, summary, details_json, html_url, notified, created_at
+                FROM inbox_events
+                {where_sql}
+                ORDER BY rowid DESC
+                LIMIT ?
+                """,
+                [*params, lim],
+            ).fetchall()
+            return [self._row_to_inbox_dict(r) for r in reversed(rows)]
 
     def list_touched_issue_numbers(
         self, repo_key: str, *, since_iso: str | None = None

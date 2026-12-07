@@ -7,10 +7,11 @@ import shlex
 import subprocess
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from coding_bot.sessions.ledger import SessionLedger
 from coding_bot.sessions.models import HookConfig, PushRecord, TrackedBranch
+from coding_bot.store import StateStore
 
 
 class TransportError(RuntimeError):
@@ -41,6 +42,16 @@ class SessionTransport(ABC):
     ) -> list[TrackedBranch]:
         """Query tracked branches/PRs from the central ledger."""
 
+    def query_inbox_events(
+        self,
+        *,
+        since_id: int = 0,
+        repo_slug: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Query notified inbox events incrementally by rowid cursor (oldest-first)."""
+        return []
+
 
 class LocalSqliteTransport(SessionTransport):
     """Direct local SQLite access when `coding-bot` runs on the same machine."""
@@ -69,6 +80,24 @@ class LocalSqliteTransport(SessionTransport):
         finally:
             ledger.close()
 
+    def query_inbox_events(
+        self,
+        *,
+        since_id: int = 0,
+        repo_slug: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        store = StateStore(self.db_path)
+        try:
+            return store.list_inbox_events_since(
+                since_id=since_id,
+                repo_slug=repo_slug,
+                limit=limit,
+                only_notified=True,
+            )
+        finally:
+            store.close()
+
     def query_branches(
         self,
         *,
@@ -93,6 +122,24 @@ class LocalSqliteTransport(SessionTransport):
             )
         finally:
             ledger.close()
+
+    def query_inbox_events(
+        self,
+        *,
+        since_id: int = 0,
+        repo_slug: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        store = StateStore(self.db_path)
+        try:
+            return store.list_inbox_events_since(
+                since_id=since_id,
+                repo_slug=repo_slug,
+                limit=limit,
+                only_notified=True,
+            )
+        finally:
+            store.close()
 
 
 class SshTransport(SessionTransport):
@@ -203,6 +250,37 @@ class SshTransport(SessionTransport):
         if not isinstance(raw, list):
             return []
         return [TrackedBranch.from_dict(item) for item in raw if isinstance(item, dict)]
+
+    def query_inbox_events(
+        self,
+        *,
+        since_id: int = 0,
+        repo_slug: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        args = [
+            "session",
+            "inbox-json",
+            "--db",
+            self.central_db_path,
+            "--since-id",
+            str(max(0, int(since_id))),
+            "--limit",
+            str(max(1, int(limit))),
+        ]
+        if repo_slug:
+            args.extend(["--repo", repo_slug])
+        proc = self._ssh_exec(args, timeout_sec=max(self.timeout_sec, 8))
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+            raise TransportError(f"Remote inbox query failed: {detail}")
+        try:
+            raw = json.loads(proc.stdout.strip() or "[]")
+        except json.JSONDecodeError as exc:
+            raise TransportError(f"Invalid inbox JSON from central ledger: {exc}") from exc
+        if not isinstance(raw, list):
+            return []
+        return [item for item in raw if isinstance(item, dict)]
 
 
 def build_transport(hook_cfg: HookConfig) -> SessionTransport:

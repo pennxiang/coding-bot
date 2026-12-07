@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 
 from coding_bot.sessions.ledger import SessionLedger
 from coding_bot.sessions.models import HookConfig, PushRecord, TrackedBranch
@@ -48,6 +49,20 @@ class SessionSyncService:
         finally:
             local_ledger.close()
 
+    def query_inbox_events(
+        self,
+        *,
+        since_id: int = 0,
+        repo_slug: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Query incremental inbox events from the central ledger via configured transport."""
+        return self.transport.query_inbox_events(
+            since_id=since_id,
+            repo_slug=repo_slug,
+            limit=limit,
+        )
+
     def sync_pending(self, *, limit: int = 100) -> int:
         """Replay all locally backed-up records with `synced_at IS NULL` to central."""
         if self.hook_cfg.is_local_central:
@@ -57,6 +72,20 @@ class SessionSyncService:
             return self._flush_unsynced_ledger(local_ledger, limit=limit)
         finally:
             local_ledger.close()
+
+    def query_inbox_events(
+        self,
+        *,
+        since_id: int = 0,
+        repo_slug: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Query incremental inbox events from the central ledger via configured transport."""
+        return self.transport.query_inbox_events(
+            since_id=since_id,
+            repo_slug=repo_slug,
+            limit=limit,
+        )
 
     def _flush_unsynced_ledger(self, local_ledger: SessionLedger, *, limit: int = 100) -> int:
         pending = local_ledger.list_unsynced(limit=limit)
@@ -125,3 +154,17 @@ class SessionSyncService:
             )
         finally:
             local_ledger.close()
+
+    def query_inbox_events(
+        self,
+        *,
+        since_id: int = 0,
+        repo_slug: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Query incremental inbox events from the central ledger via configured transport."""
+        return self.transport.query_inbox_events(
+            since_id=since_id,
+            repo_slug=repo_slug,
+            limit=limit,
+        )

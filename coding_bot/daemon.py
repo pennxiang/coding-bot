@@ -2133,7 +2133,7 @@ class CodingBotDaemon:
                 "2. board / 看板 [天数] — 查看任务看板、PR 合入状态与 CI/Review 卡点\n"
                 "3. inbox / 消息 [条数] — 查看最近精选提醒（评论/Review/CI）\n"
                 "4. sessions / 会话 [pr] [open] [机器名] [条数] — 查看 PR/分支会话台账（零 Token）\n"
-                "5. digest / 汇总 / 日报 [机器名] — 查看今日已合入可清理清单与待处理 PR 续跑指令\n"
+                "5. digest / 汇总 / 日报 [open|merged] [仓库] [机器名] — 查看今日已合入可清理清单与待处理 PR 续跑指令\n"
                 "6. usage — 查看今日 Token 与订阅余量\n"
                 "7. cancel [仓库] #<编号> — 取消任务\n"
                 "8. <仓库> #<编号> [mode] [说明] — 触发 Gitea/GitHub 任务"
@@ -2178,7 +2178,33 @@ class CodingBotDaemon:
             return format_sessions_text(items)
 
         if head in ("digest", "/digest", "汇总", "日报"):
-            host_filter = tokens[1] if len(tokens) >= 2 else ""
+            state_filter = "all"
+            repo_filter = ""
+            host_filter = ""
+            configured_repos = {
+                r.slug.lower(): r.slug for r in self.config.repos
+            }
+            configured_shorts = {
+                r.slug.rsplit("/", 1)[-1].lower(): r.slug for r in self.config.repos
+            }
+            for tok in tokens[1:]:
+                low = tok.lower()
+                if low in ("open", "--open", "进行中", "未合入"):
+                    state_filter = "open"
+                elif low in ("merged", "--merged", "已合入", "合入"):
+                    state_filter = "merged"
+                elif low in ("all", "全部"):
+                    state_filter = "all"
+                elif low.startswith("repo="):
+                    repo_filter = tok.split("=", 1)[1].strip()
+                elif low.startswith("host="):
+                    host_filter = tok.split("=", 1)[1].strip()
+                elif not repo_filter and low in configured_repos:
+                    repo_filter = configured_repos[low]
+                elif not repo_filter and low in configured_shorts:
+                    repo_filter = configured_shorts[low]
+                elif not host_filter:
+                    host_filter = tok
             watcher = self.inbox_watcher or InboxWatcher(
                 config=self.config,
                 store=self.store,
@@ -2186,7 +2212,11 @@ class CodingBotDaemon:
                 notifier=self.notifier,
                 session_ledger=self.session_ledger,
             )
-            return watcher.build_daily_digest(host_id=host_filter)
+            return watcher.build_daily_digest(
+                host_id=host_filter,
+                state=state_filter,
+                repo_slug=repo_filter,
+            )
 
         if head in ("new", "/new", "reset", "/reset", "重置", "新对话"):
             return self._reset_channel_chat_session(msg.channel, msg.user_id)

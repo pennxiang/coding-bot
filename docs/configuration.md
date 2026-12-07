@@ -56,6 +56,7 @@ timeout_sec = 0               # Unlimited total wall-clock duration while active
 | :--- | :--- | :--- |
 | **WeChat ClawBot** | `[weixin]` | Bidirectional DM commands + read-only chat + **persistent offline pending-push queue** (if `context_token` expires with `ret=-2`, up to 20 high-signal alerts are queued in `weixin-state.json` for 24h and auto-flushed on your next DM). |
 | **Huawei WeLink** | `[notifications.welink]` | Native Group Robot webhook (`messageType="text"`), supports `webhook_url_env` / `webhook_url_keychain`, auto-chunking (`max_chars = 2000`), and token-redacted logs. |
+| **Bark (iOS/macOS)** | `[notifications.bark]` | Supports self-hosted local `bark-server` (`http://127.0.0.1:8080`, zero open ports) + optional **AES-128/192/256-CBC end-to-end encryption** via system `openssl` (`encryption_key_env` / `encryption_key_keychain`) so Apple APNs only sees ciphertext. |
 | **Telegram** | `[notifications.telegram]` | Live in-place `editMessageText` status cards + terminal alerts. |
 | **Generic Webhook** | `[notifications.webhook]` | Structured JSON POST for WeCom, Feishu, Slack, Bark, or custom relays. |
 

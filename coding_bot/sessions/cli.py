@@ -5,13 +5,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
+from coding_bot.notifier import FORGE_EVENT_LABELS
 from coding_bot.sessions.adapters import detect_active_session
 from coding_bot.sessions.attach import build_attach_plan, resolve_local_host_id
 from coding_bot.sessions.hook import (
@@ -31,6 +34,7 @@ from coding_bot.sessions.ledger import (
 from coding_bot.sessions.models import HookConfig, PushRecord, TrackedBranch
 from coding_bot.sessions.sync import SessionSyncService
 from coding_bot.sessions.transport import TransportError
+from coding_bot.store import StateStore
 
 ZERO_SHA = "0" * 40
 
@@ -339,6 +343,21 @@ def _cmd_query_json(args: argparse.Namespace) -> int:
         ledger.close()
 
 
+def _cmd_inbox_json(args: argparse.Namespace) -> int:
+    store = StateStore(Path(args.db).expanduser())
+    try:
+        events = store.list_inbox_events_since(
+            since_id=max(0, int(args.since_id)),
+            repo_slug=args.repo or "",
+            limit=max(1, int(args.limit)),
+            only_notified=True,
+        )
+        print(json.dumps(events, ensure_ascii=False))
+        return 0
+    finally:
+        store.close()
+
+
 def _cmd_prune(args: argparse.Namespace) -> int:
     cfg = _resolve_effective_hook_config(args.hook_config, db_override=args.db or "")
     target_db = Path(args.db).expanduser() if args.db else cfg.central_db_path
@@ -460,6 +479,107 @@ def _format_watch_delta(
     return f"[{now_hhmmss}] 🔄 {ref} {state} {host_label}{sha_part}{name_s}"
 
 
+_DESKTOP_NOTIFY_EVENT_TYPES = frozenset(
+    {
+        "pr_merged",
+        "pr_closed",
+        "ci_failed",
+        "approval_blocked",
+        "review_changes",
+        "review_requested",
+        "mention",
+        "daily_digest",
+    }
+)
+
+
+def _escape_applescript_str(text: str) -> str:
+    clean = " ".join((text or "").splitlines()).strip()
+    return clean.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def send_desktop_notification(
+    title: str,
+    body: str,
+    *,
+    subtitle: str = "",
+) -> bool:
+    """Best-effort native desktop notification (macOS osascript / Linux notify-send)."""
+    title_s = (title or "coding-bot").strip()[:120]
+    body_s = (body or "").strip()[:240]
+    if not body_s:
+        return False
+    try:
+        if sys.platform == "darwin":
+            script = (
+                f'display notification "{_escape_applescript_str(body_s)}" '
+                f'with title "{_escape_applescript_str(title_s)}"'
+            )
+            if subtitle.strip():
+                script += f' subtitle "{_escape_applescript_str(subtitle.strip()[:120])}"'
+            proc = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            return proc.returncode == 0
+        if shutil.which("notify-send"):
+            full_title = f"{title_s} — {subtitle.strip()}" if subtitle.strip() else title_s
+            proc = subprocess.run(
+                ["notify-send", full_title, body_s],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return False
+
+
+def _format_watch_inbox_event(ev: dict[str, Any], *, now_hhmmss: str = "") -> str:
+    """Format one persisted inbox_events record cleanly for live terminal streaming."""
+    ev_type = str(ev.get("event_type") or "")
+    label = FORGE_EVENT_LABELS.get(ev_type, f"🔔 [{ev_type}]")
+    ts = now_hhmmss
+    if not ts:
+        raw_ts = str(ev.get("created_at") or "")
+        ts = raw_ts[11:19] if len(raw_ts) >= 19 else raw_ts
+    prefix = f"[{ts}] " if ts else ""
+
+    if ev_type == "daily_digest":
+        summary = str(ev.get("summary") or "").strip()
+        return f"{prefix}{summary}" if summary else f"{prefix}{label}"
+
+    repo_key = str(ev.get("repo_key") or "")
+    repo_slug = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
+    repo_short = repo_slug.rsplit("/", 1)[-1] if repo_slug else ""
+    num = int(ev.get("issue_number") or 0)
+    ref = f"{repo_short} #{num}" if (repo_short and num > 0) else (repo_short or "")
+    summary = str(ev.get("summary") or "").strip()
+    summary_first = summary.splitlines()[0] if summary else ""
+    head = f"{prefix}{label}"
+    if ref:
+        head += f" {ref}"
+    if summary_first:
+        head += f" — {summary_first[:120]}"
+
+    lines = [head]
+    details = ev.get("details")
+    if isinstance(details, list):
+        for d in details[:6]:
+            ds = str(d).strip()
+            if ds:
+                lines.append(f"           {ds}")
+    url = str(ev.get("html_url") or "").strip()
+    if url:
+        lines.append(f"           🔗 {url}")
+    return "\n".join(lines)
+
+
 def _cmd_watch(args: argparse.Namespace) -> int:
     cfg = _resolve_effective_hook_config(args.hook_config, db_override=args.db or "")
     sync = SessionSyncService(cfg)
@@ -467,14 +587,19 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     if getattr(args, "mine", False) and not host_filter:
         host_filter = cfg.host_id
     pr_only = not bool(getattr(args, "all_branches", False))
-    interval = max(2, int(getattr(args, "interval", 20)))
+    interval = max(2, int(getattr(args, "interval", 15)))
     limit = max(1, int(getattr(args, "limit", 50)))
+    stream_events = not bool(getattr(args, "no_events", False))
+    recent_events_count = max(0, int(getattr(args, "recent_events", 5)))
+    desktop_notify = bool(getattr(args, "notify", False))
 
     scope_parts: list[str] = []
     scope_parts.append(f"host={host_filter}" if host_filter else "all hosts")
     if args.repo:
         scope_parts.append(f"repo={args.repo}")
     scope_parts.append("all branches" if not pr_only else "PRs")
+    if desktop_notify:
+        scope_parts.append("notify=on")
     print(
         f"👀 coding-bot watch ({', '.join(scope_parts)}, interval={interval}s) — Ctrl-C to stop",
         flush=True,
@@ -483,6 +608,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     known: dict[str, tuple[str, int | None, str, str, str]] = {}
     initialized = False
     was_offline = False
+    last_event_id = 0
 
     try:
         while True:
@@ -518,16 +644,91 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                         print(_format_watch_row(it), flush=True)
                 for it in items:
                     known[_watch_item_key(it)] = _watch_item_sig(it)
+
+                if stream_events and not used_fallback:
+                    try:
+                        seed_limit = max(1, recent_events_count)
+                        seed_events = sync.query_inbox_events(
+                            since_id=0,
+                            repo_slug=args.repo or "",
+                            limit=seed_limit,
+                        )
+                        if seed_events:
+                            last_event_id = max(int(ev.get("id") or 0) for ev in seed_events)
+                            if recent_events_count > 0:
+                                print(
+                                    f"\n--- 近期高信号动态（最近 {len(seed_events)} 条）---",
+                                    flush=True,
+                                )
+                                for ev in seed_events:
+                                    print(_format_watch_inbox_event(ev), flush=True)
+                    except TransportError:
+                        pass
+
                 initialized = True
+                if not getattr(args, "once", False):
+                    print("\n--- 实时监听中 ---", flush=True)
             else:
                 ts = datetime.now().strftime("%H:%M:%S")
+                emitted_pr_states: set[tuple[str, int, str]] = set()
                 for it in reversed(items):
                     key = _watch_item_key(it)
                     sig = _watch_item_sig(it)
                     prev = known.get(key)
                     if prev != sig:
-                        print(_format_watch_delta(it, prev, now_hhmmss=ts), flush=True)
+                        line = _format_watch_delta(it, prev, now_hhmmss=ts)
+                        print(line, flush=True)
                         known[key] = sig
+                        cur_state = sig[0]
+                        prev_state = prev[0] if prev is not None else ""
+                        if it.pr_number is not None and cur_state != prev_state and cur_state in (
+                            "merged",
+                            "closed",
+                        ):
+                            repo_short = it.repo_slug.rsplit("/", 1)[-1]
+                            emitted_pr_states.add((repo_short.lower(), it.pr_number, cur_state))
+                            if desktop_notify:
+                                host_label = it.latest_session.host_id if it.latest_session else "unknown"
+                                status_cn = "PR 已合入" if cur_state == "merged" else "PR 已关闭"
+                                send_desktop_notification(
+                                    f"coding-bot · {status_cn}",
+                                    f"{repo_short} #{it.pr_number} ({host_label}) — {it.branch}",
+                                    subtitle=it.pr_title[:60],
+                                )
+
+                if stream_events and not used_fallback:
+                    try:
+                        new_events = sync.query_inbox_events(
+                            since_id=last_event_id,
+                            repo_slug=args.repo or "",
+                            limit=50,
+                        )
+                    except TransportError:
+                        new_events = []
+                    for ev in new_events:
+                        ev_id = int(ev.get("id") or 0)
+                        if ev_id > last_event_id:
+                            last_event_id = ev_id
+                        ev_type = str(ev.get("event_type") or "")
+                        repo_key = str(ev.get("repo_key") or "")
+                        repo_slug = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
+                        repo_short = repo_slug.rsplit("/", 1)[-1] if repo_slug else ""
+                        pr_num = int(ev.get("issue_number") or 0)
+                        # Deduplicate PR merge/close if already printed from ledger delta above
+                        if ev_type == "pr_merged" and (repo_short.lower(), pr_num, "merged") in emitted_pr_states:
+                            continue
+                        if ev_type == "pr_closed" and (repo_short.lower(), pr_num, "closed") in emitted_pr_states:
+                            continue
+                        print(_format_watch_inbox_event(ev, now_hhmmss=ts), flush=True)
+                        if desktop_notify and ev_type in _DESKTOP_NOTIFY_EVENT_TYPES:
+                            label = FORGE_EVENT_LABELS.get(ev_type, ev_type)
+                            sub = f"{repo_short} #{pr_num}" if (repo_short and pr_num > 0) else repo_short
+                            body = str(ev.get("summary") or "").splitlines()[0] if ev.get("summary") else label
+                            send_desktop_notification(
+                                f"coding-bot · {label}",
+                                body,
+                                subtitle=sub,
+                            )
 
             if getattr(args, "once", False):
                 return 0
@@ -751,6 +952,15 @@ def register_session_subcommands(subparsers: argparse._SubParsersAction) -> None
     p_q.add_argument("--limit", type=int, default=30)
     p_q.set_defaults(_session_handler=_cmd_query_json)
 
+    p_iq = sess_sub.add_parser(
+        "inbox-json", help="Emit incremental inbox_events JSON (internal transport)"
+    )
+    p_iq.add_argument("--db", default="~/.coding-bot/state.db")
+    p_iq.add_argument("--since-id", type=int, default=0)
+    p_iq.add_argument("--repo", default="")
+    p_iq.add_argument("--limit", type=int, default=50)
+    p_iq.set_defaults(_session_handler=_cmd_inbox_json)
+
     p_prune = sess_sub.add_parser(
         "prune",
         help="Remove junk records from local-filesystem unit tests or non-branch refs",
@@ -802,9 +1012,25 @@ def register_session_subcommands(subparsers: argparse._SubParsersAction) -> None
             help="Watch plain branch pushes in addition to bound Pull Requests",
         )
         parser.add_argument(
-            "--interval", type=int, default=20, help="Polling interval in seconds (default: 20)"
+            "--interval", type=int, default=15, help="Polling interval in seconds (default: 15)"
         )
         parser.add_argument("--limit", type=int, default=50)
+        parser.add_argument(
+            "--recent-events",
+            type=int,
+            default=5,
+            help="Show last N high-signal inbox alerts on startup (default: 5; 0 to hide)",
+        )
+        parser.add_argument(
+            "--no-events",
+            action="store_true",
+            help="Disable inbox alert streaming (watch PR ledger state transitions only)",
+        )
+        parser.add_argument(
+            "--notify",
+            action="store_true",
+            help="Send native desktop notifications (macOS Notification Center / Linux notify-send)",
+        )
         parser.add_argument(
             "--once", action="store_true", help="Print initial snapshot once and exit"
         )

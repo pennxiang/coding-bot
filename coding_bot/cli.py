@@ -74,6 +74,18 @@ def _cmd_check_config(args: argparse.Namespace) -> int:
         notif_channels.append(f"telegram(chat_id={cfg.notifications.telegram.chat_id})")
     if cfg.notifications.webhook is not None:
         notif_channels.append("webhook")
+    if cfg.notifications.welink is not None:
+        notif_channels.append("welink")
+    if cfg.notifications.bark is not None:
+        enc_tag = (
+            ", aes-encrypted"
+            if (
+                cfg.notifications.bark.encryption_key_env
+                or cfg.notifications.bark.encryption_key_keychain
+            )
+            else ""
+        )
+        notif_channels.append(f"bark({cfg.notifications.bark.server_url}{enc_tag})")
     if notif_channels:
         print(
             f"Notifications: {', '.join(notif_channels)} "
@@ -258,6 +270,24 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             print(f"notifications[welink]: FAILED ({exc})")
             ok = False
 
+    if cfg.notifications.bark is not None:
+        from coding_bot.channels.bark import (
+            redact_bark_server_url,
+            resolve_bark_device_key,
+            resolve_bark_encryption_key,
+        )
+
+        try:
+            resolve_bark_device_key(cfg.notifications.bark)
+            enc_key = resolve_bark_encryption_key(cfg.notifications.bark)
+            enc_desc = f", AES-{len(enc_key) * 8}-CBC" if enc_key is not None else ", plaintext"
+            print(
+                f"notifications[bark]: OK ({redact_bark_server_url(cfg.notifications.bark.server_url)}{enc_desc})"
+            )
+        except ConfigError as exc:
+            print(f"notifications[bark]: FAILED ({exc})")
+            ok = False
+
     hook_cfg = load_hook_config()
     if hook_cfg is not None:
         target_desc = (
@@ -394,7 +424,11 @@ def _cmd_digest(args: argparse.Namespace) -> int:
             notifier=NullNotifier(),
             session_ledger=ledger,
         )
-        digest_text = watcher.build_daily_digest(host_id=args.host or "")
+        digest_text = watcher.build_daily_digest(
+            host_id=args.host or "",
+            state=args.state or "all",
+            repo_slug=args.repo or "",
+        )
         print(digest_text)
         if args.send:
             channels = create_channels(cfg)
@@ -445,7 +479,10 @@ def _cmd_test_notify(args: argparse.Namespace) -> int:
     import time as _time
 
     cfg = load_config(args.config)
-    notifier = create_notifier(cfg.notifications)
+    channels = create_channels(cfg)
+    notifier = compose_channel_notifier(channels)
+    if isinstance(notifier, NullNotifier):
+        notifier = create_notifier(cfg.notifications)
     if isinstance(notifier, NullNotifier):
         print(
             "Error: no active notification channel configured or token resolution failed.",
@@ -935,6 +972,13 @@ def build_parser() -> argparse.ArgumentParser:
         "digest", help="Print (or push via --send) the daily PR summary with cleanup & resume hints"
     )
     p_digest.add_argument("--config", default=str(Path("config.toml")), help="Path to config.toml")
+    p_digest.add_argument(
+        "--state",
+        default="all",
+        choices=["all", "open", "merged"],
+        help="Filter PR state section: all (default), open, or merged",
+    )
+    p_digest.add_argument("--repo", default="", help="Optional repository name or owner/repo filter")
     p_digest.add_argument("--host", default="", help="Optional machine host_id filter")
     p_digest.add_argument(
         "--send", action="store_true", help="Push the digest through configured notification channels"

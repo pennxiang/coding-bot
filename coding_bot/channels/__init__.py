@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Callable
 
+from coding_bot.channels.bark import build_bark_channel
 from coding_bot.channels.base import InboundHandler, InboundMessage, MessageChannel
 from coding_bot.channels.telegram import build_telegram_channel
 from coding_bot.channels.webhook import build_webhook_channel
@@ -21,6 +22,7 @@ _CHANNEL_REGISTRY: dict[str, ChannelFactory] = {
     "telegram": build_telegram_channel,
     "webhook": build_webhook_channel,
     "welink": build_welink_channel,
+    "bark": build_bark_channel,
     "weixin": build_weixin_channel,
 }
 

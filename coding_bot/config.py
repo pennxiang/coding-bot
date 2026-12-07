@@ -97,6 +97,15 @@ DEFAULT_WELINK_EVENTS: tuple[str, ...] = (
     "forge_event",
 )
 
+DEFAULT_BARK_EVENTS: tuple[str, ...] = (
+    "finished",
+    "failed",
+    "quota_warning",
+    "forge_event",
+)
+
+VALID_BARK_LEVELS: tuple[str, ...] = ("active", "timeSensitive", "passive", "critical")
+
 
 @dataclass(frozen=True)
 class WeLinkNotificationConfig:
@@ -110,6 +119,24 @@ class WeLinkNotificationConfig:
 
 
 @dataclass(frozen=True)
+class BarkNotificationConfig:
+    """Self-hosted or standard Bark iOS/macOS push notification config."""
+
+    server_url: str = "http://127.0.0.1:8080"
+    device_key: str = ""
+    device_key_env: str = ""
+    device_key_keychain: str = ""
+    encryption_key_env: str = ""
+    encryption_key_keychain: str = ""
+    group: str = "coding-bot"
+    sound: str = ""
+    level: str = "active"
+    icon: str = ""
+    events: tuple[str, ...] = DEFAULT_BARK_EVENTS
+    max_chars: int = 3000
+
+
+@dataclass(frozen=True)
 class NotificationsConfig:
     """Out-of-band progress and alerting configuration."""
 
@@ -117,6 +144,7 @@ class NotificationsConfig:
     telegram: TelegramNotificationConfig | None = None
     webhook: WebhookNotificationConfig | None = None
     welink: WeLinkNotificationConfig | None = None
+    bark: BarkNotificationConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -429,11 +457,60 @@ def _parse_notifications(raw_notif: Any) -> NotificationsConfig:
             max_chars=wl_max_chars,
         )
 
+    bark_cfg: BarkNotificationConfig | None = None
+    raw_bark = raw_notif.get("bark")
+    if raw_bark is not None:
+        if not isinstance(raw_bark, dict):
+            raise ConfigError("[notifications.bark] must be a table")
+        b_server = str(raw_bark.get("server_url", "http://127.0.0.1:8080")).strip().rstrip("/")
+        if not b_server.startswith(("http://", "https://")):
+            raise ConfigError("[notifications.bark].server_url must start with http:// or https://")
+        b_key = str(raw_bark.get("device_key", "")).strip()
+        b_key_env = str(raw_bark.get("device_key_env", "")).strip()
+        b_key_kc = str(raw_bark.get("device_key_keychain", "")).strip()
+        if not b_key and not b_key_env and not b_key_kc:
+            raise ConfigError(
+                "[notifications.bark] must specify device_key, device_key_env, or device_key_keychain"
+            )
+        b_enc_env = str(raw_bark.get("encryption_key_env", "")).strip()
+        b_enc_kc = str(raw_bark.get("encryption_key_keychain", "")).strip()
+        b_group = str(raw_bark.get("group", "coding-bot")).strip() or "coding-bot"
+        b_sound = str(raw_bark.get("sound", "")).strip()
+        b_level = str(raw_bark.get("level", "active")).strip() or "active"
+        if b_level not in VALID_BARK_LEVELS:
+            raise ConfigError(
+                f"[notifications.bark].level must be one of {VALID_BARK_LEVELS} (got '{b_level}')"
+            )
+        b_icon = str(raw_bark.get("icon", "")).strip()
+        b_events_raw = raw_bark.get("events", list(DEFAULT_BARK_EVENTS))
+        if not isinstance(b_events_raw, list) or not all(
+            isinstance(e, str) and e.strip() for e in b_events_raw
+        ):
+            raise ConfigError("[notifications.bark].events must be a list of strings")
+        b_max_chars = raw_bark.get("max_chars", 3000)
+        if not isinstance(b_max_chars, int) or isinstance(b_max_chars, bool) or b_max_chars <= 0:
+            raise ConfigError("[notifications.bark].max_chars must be a positive integer")
+        bark_cfg = BarkNotificationConfig(
+            server_url=b_server,
+            device_key=b_key,
+            device_key_env=b_key_env,
+            device_key_keychain=b_key_kc,
+            encryption_key_env=b_enc_env,
+            encryption_key_keychain=b_enc_kc,
+            group=b_group,
+            sound=b_sound,
+            level=b_level,
+            icon=b_icon,
+            events=tuple(e.strip().lower() for e in b_events_raw),
+            max_chars=b_max_chars,
+        )
+
     return NotificationsConfig(
         progress_interval_sec=progress_interval,
         telegram=tg_cfg,
         webhook=wh_cfg,
         welink=welink_cfg,
+        bark=bark_cfg,
     )
 
 
